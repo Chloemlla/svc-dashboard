@@ -1,12 +1,15 @@
 import glob, os, re, subprocess, time
 from datetime import datetime
 from svcdash.i18n import t, DEFAULT_LANG
+from svcdash.config import SERVICE_HOME
+
+SERVICE_USER = os.environ.get("SVC_USER") or SERVICE_HOME.name
 # ---------------- 定时任务 / 看门狗扫描 ----------------
 # 不硬编码任何任务:自动枚举 cron(用户/root/系统/cron.d)与 systemd timers
 # (系统 + 用户),按名称启发式打类型标签。
 
 CRON_FILES = [
-    ("user", "/var/spool/cron/crontabs/tetsuya"),
+    ("user", f"/var/spool/cron/crontabs/{SERVICE_USER}"),
     ("root", "/var/spool/cron/crontabs/root"),
     ("system", "/etc/crontab"),
 ]
@@ -127,8 +130,8 @@ def _run_timers(scope, lang=DEFAULT_LANG):
     env = None
     cmd = ["systemctl"]
     if scope == "user":
-        # 通过 machinectl 访问 tetsuya 的 user manager(root 直接连不上 user bus)
-        cmd += ["--machine=tetsuya@.host", "--user"]
+        # 通过 machinectl 访问服务用户的 user manager(root 直接连不上 user bus)
+        cmd += [f"--machine={SERVICE_USER}@.host", "--user"]
     try:
         r = subprocess.run(cmd + ["list-unit-files", "--type=timer", "--no-pager", "--plain"],
                            capture_output=True, text=True, timeout=5, env=env)
@@ -136,8 +139,11 @@ def _run_timers(scope, lang=DEFAULT_LANG):
         return []
     tasks = []
     for line in r.stdout.splitlines():
-        unit, _, state = line.partition(" ")
-        if not unit.endswith(".timer"):
+        fields = line.split()
+        if len(fields) < 2 or not fields[0].endswith(".timer"):
+            continue
+        unit, state = fields[:2]
+        if state in {"masked", "masked-runtime"}:
             continue
         try:
             show = subprocess.run(cmd + ["show", unit, "-p", "NextElapseUSec", "-p",

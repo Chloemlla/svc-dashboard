@@ -1,11 +1,10 @@
 [Unit]
-Description=Publish svc-dashboard static snapshot every 10 minutes
+Description=Publish svc-dashboard machine snapshots three times daily
 
 [Timer]
-OnBootSec=3min
-OnUnitActiveSec=10min
-RandomizedDelaySec=30s
-Persistent=true
+OnCalendar=*-*-* 08,14,20:00:00
+RandomizedDelaySec=5min
+Persistent=false
 Unit=svc-dashboard-static-publish.service
 
 [Install]
