@@ -78,8 +78,37 @@ def collect(force=False):
             cursor = result['pageInfo']['endCursor']
         data = {'ok': True, 'login': login, 'updated_at': time.time(), 'items': items, 'truncated': result['pageInfo']['hasNextPage']}
     except Exception:
-        data = dict(previous, stale=True, error='sync_failed')
-        # Keep the last successful timestamp and data; never replace failures with zero.
+        try:
+            query = f'is:pr author:{login} is:public sort:updated-desc'
+            response = json.loads(subprocess.check_output(
+                ['gh', 'api', '--method', 'GET', 'search/issues', '-f', f'q={query}', '-f', 'per_page=100'],
+                timeout=60, stderr=subprocess.PIPE))
+            rows = response.get('items') if isinstance(response, dict) else None
+            if not isinstance(rows, list):
+                raise ValueError('invalid REST pull request search response')
+            items = []
+            for row in rows:
+                repo_url = str(row.get('repository_url') or '')
+                repo = repo_url.rsplit('/repos/', 1)[-1] if '/repos/' in repo_url else ''
+                owner = row.get('user', {}).get('login')
+                if not repo or owner != login or row.get('pull_request') is None:
+                    continue
+                state = str(row.get('state', '')).upper()
+                item = {
+                    'number': row.get('number'), 'title': row.get('title', ''), 'url': row.get('html_url', ''),
+                    'state': state, 'isDraft': bool(row.get('draft')), 'updatedAt': row.get('updated_at'),
+                    'createdAt': row.get('created_at'), 'mergedAt': None,
+                    'reviewDecision': None, 'mergeable': None, 'ci': None,
+                    'repo': repo, 'private': False,
+                    'comments': row.get('comments', 0), 'additions': None,
+                    'deletions': None,
+                }
+                item['category'] = classify(item)
+                items.append(item)
+            data = {'ok': True, 'login': login, 'updated_at': time.time(), 'items': items, 'truncated': len(rows) >= 100}
+        except Exception:
+            data = dict(previous, stale=True, error='sync_failed')
+            # Keep the last successful timestamp and data; never replace failures with zero.
     PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = PATH.with_suffix('.tmp')
     tmp.write_text(json.dumps(data, ensure_ascii=False))

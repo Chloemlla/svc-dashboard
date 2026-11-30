@@ -12,7 +12,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from svcdash.config import DEFAULT_LANG, STATIC_DIR, github_repository
-from svcdash.export import sanitize_text
+from svcdash.privacy import sanitize_text
 from svcdash.i18n import L10N, LANG_KEYS
 from svcdash.icons import ICONS
 from svcdash.privacy import redact_marker_re, scan_for_secrets
@@ -33,18 +33,21 @@ def build(output_dir, cname=None):
                 source = path.read_text(encoding="utf-8")
             except (OSError, UnicodeError):
                 continue
-            path.write_text(sanitize_text(source, mask_ips=True, mask_paths=True, source_code=True), encoding="utf-8")
+            source = sanitize_text(source, mask_ips=True, mask_paths=True, source_code=True)
+            source = re.sub(r'(?i)\b(?:[a-z0-9-]+\.){2,}ts\.net\b', 'private-host.invalid', source)
+            path.write_text(source, encoding="utf-8")
 
     assets = b"".join((static_output / name).read_bytes() for name in ("app.css", "app.js", "magpie-view.js"))
     version = hashlib.sha256(assets).hexdigest()[:12]
     for lang in LANG_KEYS:
-        html = _render_shell_core("127.0.0.1", [], time.time(), lang, None, dynamic_auth=False)
+        html = _render_shell_core("127.0.0.1", [], time.time(), lang, None, public_only=True)
         html = re.sub(r'(app\.css\?v=)[^"\']+', r'\g<1>' + version, html)
         html = re.sub(r'(app\.js\?v=)[^"\']+', r'\g<1>' + version, html)
         html = re.sub(r'(magpie-view\.js\?v=)[^"\']+', r'\g<1>' + version, html)
         boot = {
             "static": True,
             "readonly": True,
+            "publicOnly": False,
             "auto": 0,
             "lang": lang,
             "t": L10N.get(lang, L10N[DEFAULT_LANG]),

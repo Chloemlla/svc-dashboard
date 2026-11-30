@@ -32,14 +32,13 @@ class MachineExportTest(unittest.TestCase):
         self.system = stack.enter_context(patch.object(export.sysinfo, 'sys_info', return_value={
             'cpu_usage': 2, 'test': self.synthetic_secret + ' ' + self.nas_path + ' ' + self.other_private_ip,
         }))
-        stack.enter_context(patch.object(export.sysinfo, 'sys_chart_info', return_value={'cpu_usage': 5}))
+        stack.enter_context(patch.object(export, '_machine_chart_history', return_value=[{'t': 1000, 'cpu': 5}]))
         stack.enter_context(patch.object(export.goals, 'scan_goals', return_value=[]))
         stack.enter_context(patch.object(export.goals, 'parse_completed_goals', return_value=[]))
         stack.enter_context(patch.object(export.goals, 'parse_watchdog_events', return_value=[{
             'kind': 'commit', 'ts': 1, 'time': '', 'gid': '', 'name': '', 'text': 'private commit',
         }]))
         stack.enter_context(patch.object(export.repos, 'parse_repo_commits', side_effect=AssertionError('GitHub read')))
-        stack.enter_context(patch.object(export, 'read_github_snapshot', side_effect=AssertionError('GitHub read')))
         self.repo_stats = stack.enter_context(patch.object(export.repos, 'repo_stats', return_value={'repos': []}))
         stack.enter_context(patch.object(export.tasks, 'scan_tasks', return_value=[]))
         stack.enter_context(patch.object(export.agents, 'scan_tmux_full', return_value={
@@ -61,6 +60,28 @@ class MachineExportTest(unittest.TestCase):
         stack.enter_context(patch.object(export, '_start_native_magpie_process', return_value=object()))
         stack.enter_context(patch.object(export, '_wait_native_magpie_process', side_effect=lambda job, timeout: self.native()))
         stack.enter_context(patch('svcdash.magpie_native.public_home_quotas', return_value=[{'label': 'test'}]))
+        stack.enter_context(patch('svcdash.masking_snapshot.collect', return_value={'sampledAt': 1796050000, 'periods': {}}))
+        self.catalog = stack.enter_context(patch('svcdash.extension_snapshot.collect', return_value={
+            'ok': True, 'sampledAt': 1796033821, 'agents': [], 'mcp': [], 'skills': [],
+            'hidden': {'mcp': 0, 'skills': 0}, 'skillUsage': {},
+        }))
+
+    def test_recent_masking_rows_are_exported_only_from_fresh_projected_trace(self):
+        snapshot = self.native.return_value
+        rows = [{'minute': 1796049480, 'agent': 'pi', 'provider': 'opencode-go', 'count': 4, 'kinds': ['secret']}]
+        snapshot['maskingRecent'] = rows
+        export.export_machine_snapshot(self.dest)
+        published = self.read('magpie.json')['snapshot']
+        self.assertEqual(published['masking']['recent'], rows)
+        self.assertNotIn('maskingRecent', published)
+        snapshot.update(stale=True, maskingRecent=rows)
+        export.export_machine_snapshot(self.dest)
+        self.assertNotIn('recent', self.read('magpie.json')['snapshot']['masking'])
+        snapshot.update(stale=False, maskingRecent=[dict(rows[0], key='not-for-publication')])
+        export.export_machine_snapshot(self.dest)
+        published = self.read('magpie.json')['snapshot']
+        self.assertNotIn('maskingRecent', published)
+        self.assertNotIn('masking', published)
 
     def read(self, name):
         return json.loads((self.dest / name).read_bytes())
@@ -71,13 +92,18 @@ class MachineExportTest(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertIsInstance(result['generated_at'], int)
         self.assertEqual(set(result['pages']), {'zh', 'en', 'ja'})
-        self.assertEqual(set(result), {'ok', 'generated_at', 'pages', 'chartData'})
+        self.assertEqual(set(result), {'ok', 'generated_at', 'pages', 'chartData', 'extensionCatalog'})
+        catalog = result['extensionCatalog']
+        self.assertTrue(catalog['ok'])
+        self.assertEqual(catalog, self.catalog.return_value)
+        self.assertNotIn('/home/', json.dumps(catalog))
         self.services.assert_called_once()
         self.repo_stats.assert_called_once_with(cached_only=True)
         for lang, page in result['pages'].items():
             self.assertTrue(set(page).isdisjoint({'pullrequests', 'githubContributions', 'chezmoiIssues', 'thTasks', 'activity'}))
             self.assertEqual(page['goalsData']['events'], [])
             self.assertEqual(page['apiData']['services'][0]['cmdline'], red('cmd', lang))
+            self.assertFalse(page['magpieUsagePeriods']['today'].get('ok'))
             self.assertIn(red('term', lang), page['tmuxData']['panes'][0]['preview'][0])
             self.assertEqual(page['tl']['hosts']['lan'], '192.168.*.*')
         text = (self.dest / 'machine.json').read_text()
@@ -141,15 +167,18 @@ class RepoCacheTest(unittest.TestCase):
 
 
 class ChartExportTest(unittest.TestCase):
-    def test_existing_cache_is_sorted_deduplicated_and_extended_after_one_sleep(self):
+    def test_captures_a_fresh_one_second_recording_and_retains_it_on_failure(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'SVC_DASHBOARD_STATIC_STATE': root}):
             path = Path(root) / 'chart.json'
-            path.write_text(json.dumps([{'t': n, 'cpu': 2} for n in range(50, 0, -1)] + [{'t': 50, 'cpu': 3}]))
-            with patch.object(export.sysinfo, 'sys_chart_info', side_effect=[{'cpu_usage': None}, {'cpu_usage': 7}]), \
-                 patch.object(export.time, 'time', return_value=1), patch.object(export.time, 'sleep') as sleep:
+            path.write_text(json.dumps([{'t': 1, 'cpu': 2}]))
+            readings = [{'cpu_usage': None}] + [{'cpu_usage': n} for n in range(48)]
+            with patch.object(export.sysinfo, 'sys_chart_info', side_effect=readings), \
+                 patch.object(export.time, 'time', side_effect=range(100, 148)), patch.object(export.time, 'sleep') as sleep:
                 history = export._machine_chart_history()
-            sleep.assert_called_once_with(1)
-            self.assertEqual([row['t'] for row in history], list(range(4, 51)) + [1000])
-            self.assertEqual(history[-2]['cpu'], 3)
-            self.assertEqual(history[-1]['cpu'], 7)
+            self.assertEqual(sleep.call_count, 48)
+            self.assertEqual([row['t'] for row in history], list(range(100000, 148000, 1000)))
+            self.assertEqual([row['cpu'] for row in history], list(range(48)))
             self.assertEqual(json.loads(path.read_text()), history)
+            with patch.object(export.sysinfo, 'sys_chart_info', return_value={'cpu_usage': None}), \
+                 patch.object(export.time, 'sleep'):
+                self.assertEqual(export._machine_chart_history(), history)

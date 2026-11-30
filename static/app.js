@@ -3,9 +3,9 @@ function withSessionOptions(options = {}) {
   Object.defineProperty(options, "credentials", { value: "include", enumerable: true, configurable: true, writable: true });
   return options;
 }
-const publicSnapshotState = { machine: null, github: null, magpie: null };
-const publicSnapshotInflight = { machine: null, github: null, magpie: null, ref: null };
-const publicSnapshotChecked = { machine: 0, github: 0, magpie: 0, ref: 0 };
+const publicSnapshotState = { machine: null, magpie: null, ref: null };
+const publicSnapshotInflight = { machine: null, magpie: null, ref: null };
+const publicSnapshotChecked = { machine: 0, magpie: 0, ref: 0 };
 const publicGithubKeys = { activity: null, pullrequests: null, githubContributions: null, chezmoiIssues: null };
 function publicRepositoryFromSnapshotUrl(url = BOOT.githubSnapshotUrl) {
   try {
@@ -17,6 +17,9 @@ function publicRepositoryFromSnapshotUrl(url = BOOT.githubSnapshotUrl) {
 }
 const PUBLIC_GITHUB_REPO = BOOT.githubRepo || publicRepositoryFromSnapshotUrl();
 const PUBLIC_GITHUB_OWNER = PUBLIC_GITHUB_REPO.split('/')[0];
+const PUBLIC_GITHUB_INTERVAL = 120_000;
+const PUBLIC_GITHUB_STALE_AFTER = 45 * 60_000; // Actions targets 15 minutes, but can run late.
+const publicGithub = { pending: null, timer: null, checkedAt: null, delayed: new Set(), home: {}, feed: undefined, fetchedUrl: null, snapshot: null };
 const SERVICE_USER = BOOT.tl?.hosts?.ssh_user || BOOT.tl?.ssh_user || 'user';
 async function githubDataUrl(url) {
   if (!url) throw new Error('snapshot URL unavailable');
@@ -25,8 +28,9 @@ async function githubDataUrl(url) {
       try {
         const response = await fetch(`https://api.github.com/repos/${PUBLIC_GITHUB_REPO}/git/ref/heads/github-data`, { credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(5000) });
         const sha = response.ok ? (await response.json())?.object?.sha : '';
-        if (/^[a-f0-9]{40}$/.test(sha || '')) publicSnapshotState.ref = sha;
-        return publicSnapshotState.ref || '';
+        publicSnapshotState.ref = /^[a-f0-9]{40}$/.test(sha || '') ? sha : null;
+      } catch (_) {
+        publicSnapshotState.ref = null;
       } finally { publicSnapshotChecked.ref = Date.now(); }
     })().finally(() => { publicSnapshotInflight.ref = null; });
   }
@@ -39,41 +43,62 @@ async function fetchPublicSnapshot(kind, url, force = false) {
   if (!force && publicSnapshotState[kind] && Date.now() - publicSnapshotChecked[kind] < 60000) return publicSnapshotState[kind];
   publicSnapshotInflight[kind] = (async () => {
     try {
-      let resolved = url;
-      try { resolved = await githubDataUrl(url); } catch (_) {}
-      const response = await fetch(resolved, { credentials: 'omit', cache: 'no-cache', signal: AbortSignal.timeout(12000) });
-      if (!response.ok) throw new Error('snapshot unavailable');
-      const value = await response.json();
-      if (!value || value.ok !== true) throw new Error('invalid snapshot');
-      publicSnapshotState[kind] = value;
-    } catch (_) {
-      if (!publicSnapshotState[kind]) throw _;
+      const resolved = await githubDataUrl(url);
+      for (const target of new Set([resolved, url])) {
+        try {
+          const response = await fetch(target, { credentials: 'omit', cache: 'no-cache', signal: AbortSignal.timeout(12000) });
+          if (!response.ok) continue;
+          const value = await response.json();
+          if (value?.ok === true) {
+            publicSnapshotState[kind] = value;
+            break;
+          }
+        } catch (_) { /* Try the raw branch after a failed pinned read. */ }
+      }
     } finally { publicSnapshotChecked[kind] = Date.now(); }
     return publicSnapshotState[kind];
   })().finally(() => { publicSnapshotInflight[kind] = null; });
   return publicSnapshotInflight[kind];
 }
+const publicGithubValidators = {
+  activity: d => Array.isArray(d.events) && d.events.every(e => e?.kind === 'commit' && e.src === 'github' &&
+    Number.isFinite(e.ts) && typeof e.repo === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\/[a-f0-9]{40}$/.test(e.url)),
+  pullrequests: d => Array.isArray(d.items) && d.items.every(p => p?.private === false &&
+    /^[\w.-]+\/[\w.-]+$/.test(p.repo || '') && Number.isSafeInteger(p.number) && p.number > 0),
+  githubContributions: d => Array.isArray(d.weeks) && Array.isArray(d.projectCommits),
+};
 function validatePublicGithubSnapshot(value) {
-  const activity = value?.activity;
-  if (activity?.ok === true && Number.isFinite(activity.updated_at) &&
-      activity.updated_at >= (publicGithubKeys.activity?.updated_at || 0) && Array.isArray(activity.events) &&
-      activity.events.every(e => e?.kind === 'commit' && e.src === 'github' && Number.isFinite(e.ts) &&
-        typeof e.repo === 'string' && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\/[a-f0-9]{40}$/.test(e.url)))
-    publicGithubKeys.activity = activity;
-  const prs = value?.pullrequests;
-  if (prs?.ok === true && Array.isArray(prs.items) && prs.items.every(p => p?.private === false &&
-      /^[\w.-]+\/[\w.-]+$/.test(p.repo || '') && Number.isSafeInteger(p.number) && p.number > 0)) publicGithubKeys.pullrequests = prs;
-  const contributions = value?.githubContributions;
-  if (contributions?.ok === true && Array.isArray(contributions.weeks) && Array.isArray(contributions.projectCommits)) publicGithubKeys.githubContributions = contributions;
+  for (const [key, validate] of Object.entries(publicGithubValidators)) {
+    const section = value?.[key], previous = publicGithubKeys[key];
+    const timestamp = section?.updated_at;
+    const validTime = typeof timestamp === 'number' && timestamp > 0 && Number.isFinite(new Date(timestamp * 1000).getTime());
+    if (section?.ok === true && validate(section) && validTime && timestamp >= (previous?.updated_at || 0)) {
+      publicGithubKeys[key] = section;
+      publicGithub.delayed.delete(key);
+    } else publicGithub.delayed.add(key);
+  }
   const issues = value?.chezmoiIssues;
-  if (issues && typeof issues === 'object' && (issues.ok === true || issues.error === 'private_repository_unavailable')) publicGithubKeys.chezmoiIssues = issues;
-  return publicGithubKeys;
+  if (issues?.ok === true || issues?.error === 'private_repository_unavailable') publicGithubKeys.chezmoiIssues = issues;
 }
-async function loadStaticGithubSnapshot(force = false) {
-  if (!BOOT.static || !BOOT.githubSnapshotUrl) return publicGithubKeys;
-  const value = await fetchPublicSnapshot('github', BOOT.githubSnapshotUrl, force).catch(() => null);
-  if (value) validatePublicGithubSnapshot(value);
-  return publicGithubKeys;
+async function readPublicGithubSnapshot() {
+  const url = BOOT.githubSnapshotUrl;
+  if (!url) return null;
+  const resolved = await githubDataUrl(url);
+  // A SHA identifies immutable content. An unchanged ref needs no JSON download.
+  if (resolved !== url && resolved === publicGithub.fetchedUrl) return publicGithub.snapshot;
+  for (const target of new Set([resolved, url])) {
+    try {
+      const response = await fetch(target, { credentials: 'omit', cache: 'no-cache', signal: AbortSignal.timeout(12000) });
+      if (!response.ok) continue;
+      const snapshot = await response.json();
+      if (snapshot?.ok === true) {
+        publicGithub.fetchedUrl = target;
+        publicGithub.snapshot = snapshot;
+        return snapshot;
+      }
+    } catch (_) { /* Try the raw branch if the pinned revision is unavailable. */ }
+  }
+  return null;
 }
 async function loadStaticMachineSnapshot(force = false) {
   if (!BOOT.static || !BOOT.machineSnapshotUrl) return null;
@@ -83,29 +108,31 @@ async function loadStaticMachineSnapshot(force = false) {
   if (!page || typeof page !== 'object') return null;
   Object.assign(BOOT, page);
   BOOT.chartData = Array.isArray(value.chartData) ? value.chartData : [];
+  BOOT.extensionCatalog = value.extensionCatalog && typeof value.extensionCatalog === 'object' ? value.extensionCatalog : null;
   BOOT.generatedAt = Number(value.generated_at) || 0;
   lastUpdatedTs = BOOT.generatedAt * 1000;
   const updated = $('updated');
   if (updated && BOOT.generatedAt) updated.textContent = new Date(BOOT.generatedAt * 1000).toLocaleString({zh:'zh-CN',en:'en-US',ja:'ja-JP'}[lang]);
-  renderSys(BOOT.sysData || {});
-  drawChart();
   return page;
 }
-async function loadStaticMagpieSnapshot() {
-  if (!BOOT.static || !BOOT.magpieSnapshotUrl) return null;
-  const value = await fetchPublicSnapshot('magpie', BOOT.magpieSnapshotUrl).catch(() => null);
-  if (value?.snapshot && typeof value.snapshot === 'object') {
-    window.SVC_MAGPIE_SNAPSHOT = value.snapshot;
-    return value.snapshot;
+async function loadStaticMagpieSnapshot(force = false) {
+  let url = BOOT.magpieSnapshotUrl;
+  if (!BOOT.static) {
+    // Both shells read the same public snapshot; never fetch private masking data.
+    const repo = BOOT.githubRepo;
+    if (typeof repo !== 'string' || repo !== repo.trim() || !/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repo) || /\/\.{1,2}$/.test(repo)) return null;
+    url = `https://raw.githubusercontent.com/${repo}/github-data/magpie.json`;
   }
-  return null;
+  if (!url) return window.SVC_MAGPIE_SNAPSHOT || null;
+  const value = await fetchPublicSnapshot('magpie', url, force).catch(() => null);
+  return value?.snapshot && typeof value.snapshot === 'object' ? value.snapshot : null;
 }
 if (BOOT.static) {
   const nativeFetch = window.fetch.bind(window);
   window.fetch = (input, options) => {
     try {
       const target = new URL(typeof input === 'string' ? input : input.url, location.href);
-      if (target.origin === location.origin && target.pathname.startsWith('/api/')) return Promise.reject(new Error('Static snapshots do not use dashboard APIs'));
+      if (target.origin === location.origin && /^\/api(?:\/|$)/.test(target.pathname)) return Promise.reject(new Error('Static snapshots do not use dashboard APIs'));
     } catch (_) {}
     return nativeFetch(input, options);
   };
@@ -207,6 +234,7 @@ function initLanguageMenu() {
 }
 let authState = { authenticated: false, available: false };
 let authBusy = false;
+let authSessionRequest = null;
 
 function updateAuthState(state) {
   if (authState.authenticated !== state.authenticated) tmuxHubCache = { t: 0, data: null };
@@ -226,11 +254,19 @@ function enterConsole() {
   location.assign('/console?lang=' + encodeURIComponent(LANG) + target);
 }
 async function requestAuth(action) {
-  const response = await fetch("/api/auth/" + action, withSessionOptions({ cache: "no-store",
-    ...(action === "session" ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }) }));
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.code || "auth_unavailable");
-  updateAuthState(data);
+  if (action === "session" && authSessionRequest) return authSessionRequest;
+  const request = (async () => {
+    const response = await fetch("/api/auth/" + action, withSessionOptions({ cache: "no-store",
+      ...(action === "session" ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }) }));
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.code || "auth_unavailable");
+    updateAuthState(data);
+    return data;
+  })();
+  if (action !== "session") return request;
+  authSessionRequest = request;
+  try { return await request; }
+  finally { authSessionRequest = null; }
 }
 async function loginToConsole() {
   if (BOOT.static || authBusy) return;
@@ -304,6 +340,7 @@ let filter = "user"; // 默认只显示用户服务, 隐藏系统服务
 let services = [];
 const svcView = { tab: "svc", query: "", sort: "port", systemLogTimer: null, systemLogBusy: false };
 const nativeMagpieViews = {};
+const USAGE_TABS = ['magpie-usage', 'sessions', 'usage', 'masking'];
 let curUsageTab="magpie-usage";
 let homeUsageBusy=false,homeUsageAt=0;
 let githubHeatmapAt=0,githubHeatmapBusy=false,githubHeatmapAnimated=false;
@@ -1477,19 +1514,31 @@ async function load(alsoSys) {
   const btns = [$("refresh"), $("fab-refresh")].filter(Boolean);
   btns.forEach(b => { b.classList.add("spinning"); b.setAttribute("aria-disabled", "true"); });
 
-  refreshHomeUsage(); refreshGithubHeatmap();
+  if (!BOOT.static) { refreshHomeUsage(); refreshGithubHeatmap(); }
   refreshInFlight = (async () => {
     try {
       if (BOOT.static) {
+        const previousChart = BOOT.chartData;
         await loadStaticMachineSnapshot(!!alsoSys);
         if (BOOT.apiData && BOOT.apiData.ok !== false) applyApiData(BOOT.apiData);
         if (BOOT.sysData) renderSys(BOOT.sysData);
         if (BOOT.vmsData) renderVms(BOOT.vmsData);
+        if (curVmDetailId) openVmDetail(curVmDetailId);
+        if (BOOT.chartData !== previousChart) staticChartOffset = 0;
+        drawChart();
+        syncStaticChartReplay();
+        refreshHomeUsage(true);
         if (BOOT.generatedAt) {
           lastUpdatedTs = BOOT.generatedAt * 1000;
           const sampled = $('hp-resource-sampled');
-          if (sampled) sampled.innerHTML = `${escHtml(t('monitor_snapshot'))} ${new Date(lastUpdatedTs).toLocaleString(LOCALE_TAG)}${Date.now() - lastUpdatedTs > 86400000 || BOOT.apiData?.stale || BOOT.sysData?.stale ? ' · ' + escHtml(t('pr_stale')) : ''}`;
+          if (sampled) {
+            sampled.hidden = false;
+            sampled.textContent = `${t('monitor_snapshot')} ${new Date(lastUpdatedTs).toLocaleString(LOCALE_TAG)}${Date.now() - lastUpdatedTs > 86400000 || BOOT.apiData?.stale || BOOT.sysData?.stale ? ' · ' + t('pr_stale') : ''}`;
+          }
         }
+        if (curCat === 'agent') await refreshAgentsPage();
+        if (curCat === 'usage') await refreshUsagePage(!!alsoSys);
+        if (curCat === 'extensions') loadExtensions();
         return;
       }
       ompCache = null; tasksCache = null; tmuxCache = null; // 手动刷新清面板缓存,拿到最新 agent/tmux/任务状态
@@ -1528,9 +1577,15 @@ async function load(alsoSys) {
 
 // 统一全站刷新调度器：防重入、联动当前页数据刷新，顶栏按钮与下拉刷新共享
 async function triggerSharedRefresh(opts = {}) {
+  if (BOOT.static) {
+    await Promise.all([load(true), schedulePublicGithub(true)]);
+    if (curCat === 'activity' && prState().tab === 'tasks') await thRenderTasks(true);
+    return;
+  }
   const isPull = !!opts.isPull;
   try {
     await load(true);
+    if (curCat === 'usage' && curUsageTab === 'masking') return await refreshMasking(true);
     if (typeof page !== "undefined") {
       if (page === 1 && typeof renderActivityPage === "function") {
         await renderActivityPage();
@@ -1562,29 +1617,145 @@ async function triggerSharedRefresh(opts = {}) {
    概要摘要 + 告警中心(轻量) + 日志时间线 —— 移动端概要/日志页的数据层。
    桌面端 renderOverview 直接返回,布局零变化。
    /api/goals 15s 缓存,概要与日志页共用。 */
+// Public Pages uses one clock and one request for all GitHub panels. Only the
+// current view is rendered; switching tabs can reuse the in-memory snapshot.
+function publicGithubView() {
+  if (curCat === 'home') return 'home';
+  if (curCat === 'activity' && ['feed', 'prs'].includes(prState().tab)) return prState().tab;
+  return null;
+}
+function refreshPublicGithub() {
+  if (!publicGithub.pending) {
+    publicGithub.pending = readPublicGithubSnapshot()
+      .then(validatePublicGithubSnapshot, () => validatePublicGithubSnapshot(null))
+      .finally(() => {
+        publicGithub.checkedAt = Date.now();
+        publicGithub.pending = null;
+        schedulePublicGithub();
+      });
+  }
+  return publicGithub.pending;
+}
+async function loadStaticGithubSnapshot() {
+  if (publicGithub.checkedAt === null || publicGithub.pending) await refreshPublicGithub();
+  return publicGithubKeys;
+}
+function schedulePublicGithub(force = false) {
+  if (!BOOT.static) return;
+  clearTimeout(publicGithub.timer);
+  publicGithub.timer = null;
+  const view = publicGithubView();
+  if (document.hidden) return;
+  if (!view) return force && curCat === 'activity' ? refreshPublicGithub() : undefined;
+  if (!publicGithub.pending) {
+    const dueIn = publicGithub.checkedAt === null ? 0 : PUBLIC_GITHUB_INTERVAL - (Date.now() - publicGithub.checkedAt);
+    if (!force && dueIn > 0) publicGithub.timer = setTimeout(schedulePublicGithub, dueIn);
+    else refreshPublicGithub();
+  }
+  renderPublicGithubView(view);
+  return publicGithub.pending;
+}
+function updatePublicGithubStatus(el, key, truncated = false) {
+  if (!el) return;
+  const section = publicGithubKeys[key];
+  let text = t(publicGithub.pending ? 'a_loading' : 'extensions_unavailable');
+  if (section) {
+    const time = new Date(section.updated_at * 1000).toLocaleString(LOCALE_TAG);
+    const stale = section.stale || section.error || publicGithub.delayed.has(key) ||
+      Date.now() - section.updated_at * 1000 >= PUBLIC_GITHUB_STALE_AFTER;
+    text = [t('footer_updated', {time}), stale && t('pr_stale'), truncated && section.truncated && t('pr_truncated')]
+      .filter(Boolean).join(' · ');
+  }
+  if (el.textContent !== text) el.textContent = text;
+}
+function publicGithubControl(anchor, id, key, allowRefresh = false) {
+  if (!anchor) return;
+  let status = $(id);
+  if (!status) {
+    const row = document.createElement('div');
+    row.className = 'page-tools';
+    status = document.createElement('span');
+    status.id = id;
+    status.className = 'page-hint';
+    status.setAttribute('role', 'status');
+    row.append(status);
+    if (allowRefresh) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.id = `${id}-refresh`;
+      button.className = 'btn';
+      button.textContent = t('refresh');
+      button.addEventListener('click', () => schedulePublicGithub(true));
+      row.append(button);
+    }
+    anchor.before(row);
+  }
+  $(id + '-refresh')?.setAttribute('aria-disabled', String(!!publicGithub.pending));
+  updatePublicGithubStatus(status, key);
+}
+function renderPublicFeed(force = false) {
+  const activity = publicGithubKeys.activity;
+  publicGithubControl($('act-filters'), 'act-github-fresh', 'activity', true);
+  if ($('act-github-fresh')) $('act-github-fresh').parentElement.hidden = false;
+  if (publicGithub.checkedAt !== null && (force || publicGithub.feed !== activity)) {
+    publicGithub.feed = activity;
+    renderActivityFeed(activity);
+  }
+}
+function renderPublicPullRequests() {
+  const state = prState(), panel = $('pr-panel');
+  if (!panel) return;
+  const mounted = !!$('pr-list');
+  if (!mounted) mountPullRequests(panel, state);
+  if (!mounted || state.data !== publicGithubKeys.pullrequests) {
+    state.data = publicGithubKeys.pullrequests;
+    updatePullRequests();
+  }
+  $('pr-refresh')?.setAttribute('aria-disabled', String(!!publicGithub.pending));
+  updatePublicGithubStatus($('pr-fresh'), 'pullrequests', true);
+}
+function renderPublicGithubView(view) {
+  if (view === 'feed') return renderPublicFeed();
+  if (view === 'prs') return renderPublicPullRequests();
+  const { activity, pullrequests, githubContributions } = publicGithubKeys;
+  publicGithubControl($('hp-pr-body'), 'hp-pr-fresh', 'pullrequests', true);
+  publicGithubControl($('hp-activity-list'), 'hp-activity-fresh', 'activity');
+  publicGithubControl($('hp-github-chart'), 'hp-github-fresh', 'githubContributions');
+  if (publicGithub.checkedAt === null) return;
+  const previous = publicGithub.home;
+  if (previous.pullrequests !== pullrequests) {
+    homePrData = pullrequests;
+    renderHomePr();
+  }
+  if (previous.activity !== activity) {
+    if (activity) renderSnapshotRepositories(activity.events);
+    else renderRecentRepositories(null);
+  }
+  if (previous.activity !== activity || previous.pullrequests !== pullrequests) {
+    renderHomeActivityLog(activity?.events || [], []);
+  }
+  if (previous.githubContributions !== githubContributions || previous.activity !== activity) {
+    githubHeatmapData = githubContributions && { ...githubContributions, activityEvents: activity?.events,
+      activityUpdatedAt: activity?.updated_at };
+    if (githubHeatmapData) {
+      renderGithubHeatmap();
+      renderMonthCalendar();
+    }
+  }
+  if (previous.pullrequests !== pullrequests || previous.githubContributions !== githubContributions) renderHomeRepoRanks();
+  publicGithub.home = { activity, pullrequests, githubContributions };
+}
+
 let lastUpdatedTs = Date.now();
 let goalsCache = { t: 0, data: null };
 const LOG_LIMIT = 200;
-let publicActivity = null, publicActivityRequest = null, publicActivityCheckedAt = 0;
-
-async function fetchStaticGoalsData(force) {
-  const page = BOOT.goalsData || { events: [] };
-  if (!publicActivityRequest && (force || Date.now() - publicActivityCheckedAt >= 120000)) {
-    publicActivityRequest = (async () => {
-      try {
-        await loadStaticGithubSnapshot(force);
-        publicActivity = publicGithubKeys.activity || publicActivity;
-      } finally { publicActivityCheckedAt = Date.now(); }
-    })().catch(() => {}).finally(() => { publicActivityRequest = null; });
-  }
-  if (publicActivityRequest) await publicActivityRequest;
-  const localEvents = (page.events || []).filter(event => event.kind !== 'commit');
-  if (!publicActivity) return page.events?.length ? page : null;
-  return { ...page, events: [...publicActivity.events, ...localEvents].sort((a, b) => b.ts - a.ts) };
-}
-
 async function fetchGoalsData(force) {
-  if (BOOT.static) return fetchStaticGoalsData(force);
+  if (BOOT.static) {
+    const { activity } = await loadStaticGithubSnapshot();
+    const data = BOOT.goalsData || {};
+    const events = (data.events || []).filter(event => event.kind !== 'commit');
+    return { ...data, events: [...(activity?.events || []), ...events].sort((a, b) => b.ts - a.ts) };
+  }
   const now = Date.now();
   if (!force && goalsCache.data && now - goalsCache.t < 15000) return goalsCache.data;
   const snap = snapGet("goals");
@@ -1733,7 +1904,7 @@ function refreshHomePr(force = false) {
   if (!$('hp-pr-body') || homePrRequest || (!force && Date.now() - homePrAt < 120000)) return homePrRequest;
   homePrAt = Date.now();
   homePrRequest = (async () => {
-    const data = BOOT.static ? (await loadStaticGithubSnapshot(force)).pullrequests : await tlGet('/api/pullrequests');
+    const data = await tlGet('/api/pullrequests');
     if (data?.ok || !homePrData?.ok) homePrData = data;
   })().catch(() => {}).finally(() => { homePrRequest = null; renderHomePr(); renderHomeActivityLog(); renderHomeRepoRanks(); });
   return homePrRequest;
@@ -1887,7 +2058,7 @@ function renderHomeActivityLog(events, goals) {
     const isCommit = e.kind === "commit";
     const isSync = isCommit && e.origin === "both";
     const kind = isSync ? "sync" : isCommit ? "commit" : "goal";
-    const msg = (e.text || "").split("\n")[0].trim() || (e.short_sha || "commit");
+    const msg = (e.text || e.subject || "").split("\n")[0].trim() || (e.short_sha || "commit");
     items.push({
       ts: Number(e.ts) || 0,
       kind: kind,
@@ -2016,19 +2187,32 @@ function renderRepoShareChart(activeIndex = 0) {
   });
   chart.setAttribute('aria-label',t(repoShareSource === 'commits' ? 'repo_share_commit_total' : repoShareSource === 'prs' ? 'repo_share_pr_total' : 'repo_share_total',{count:total}));
   chart.innerHTML=wedges.join('');
-  detail.innerHTML=`<strong>${escHtml(rows[activeIndex].repo)}</strong><span>${escHtml(t(selectedKey,{count:rows[activeIndex].count,percent:rows[activeIndex].percent.toFixed(1)}))}</span>`;
-  legend.innerHTML=rows.map((row,index)=>`<li><button type="button" class="repo-share-legend-button${index===activeIndex?' active':''}" data-share-index="${index}" aria-pressed="${index===activeIndex}"><i style="--repo-share-color:${colors[index%colors.length]}" aria-hidden="true"></i><span>${escHtml(row.repo)}</span><b>${row.count}</b><small>${row.percent.toFixed(1)}%</small></button></li>`).join('');
-  const select=index=>{if(!Number.isInteger(index)||!rows[index])return;renderRepoShareChart(index);};
-  chart.querySelectorAll('[data-share-index]').forEach(path=>{
-    path.addEventListener('pointerenter',()=>select(Number(path.dataset.shareIndex)));
-    path.addEventListener('focus',()=>select(Number(path.dataset.shareIndex)));
-    path.addEventListener('click',()=>select(Number(path.dataset.shareIndex)));
-  });
-  legend.querySelectorAll('[data-share-index]').forEach(button=>{
-    button.addEventListener('pointerenter',()=>select(Number(button.dataset.shareIndex)));
-    button.addEventListener('focus',()=>select(Number(button.dataset.shareIndex)));
-    button.addEventListener('click',()=>select(Number(button.dataset.shareIndex)));
-  });
+  legend.innerHTML=rows.map((row,index)=>`<li><button type="button" class="repo-share-legend-button" data-share-index="${index}"><i style="--repo-share-color:${colors[index%colors.length]}" aria-hidden="true"></i><span>${escHtml(row.repo)}</span><b>${row.count}</b><small>${row.percent.toFixed(1)}%</small></button></li>`).join('');
+  const controls = [...chart.querySelectorAll('[data-share-index]'), ...legend.querySelectorAll('[data-share-index]')];
+  const select = index => {
+    const row = rows[index];
+    detail.innerHTML = `<strong>${escHtml(row.repo)}</strong><span>${escHtml(t(selectedKey,{count:row.count,percent:row.percent.toFixed(1)}))}</span>`;
+    for (const control of controls) {
+      const active = Number(control.dataset.shareIndex) === index;
+      control.classList.toggle('active', active);
+      control.setAttribute('aria-pressed', String(active));
+    }
+  };
+  select(activeIndex);
+  for (const control of controls) {
+    const activate = () => select(Number(control.dataset.shareIndex));
+    control.addEventListener('pointerenter', activate);
+    control.addEventListener('focus', activate);
+    control.addEventListener('click', activate);
+    if (control instanceof SVGElement) {
+      control.addEventListener('keydown', event => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        event.stopPropagation();
+        activate();
+      });
+    }
+  }
 }
 
 function bindRepoShareDialog() {
@@ -2042,6 +2226,7 @@ function bindRepoShareDialog() {
       repoShareSource = trigger.dataset.repoShare || 'pushes';
       if (!dialog.open) dialog.showModal();
       renderRepoShareChart();
+      if (BOOT.static) return;
       if (repoShareSource === 'pushes') {
         const data=await fetchGoalsData(true);
         if(data?.events) {
@@ -2060,7 +2245,11 @@ function bindRepoShareDialog() {
     });
   });
   $('repo-share-close')?.addEventListener('click',close);
-  dialog.addEventListener('click',event=>{if(event.target===dialog)close();});
+  dialog.addEventListener('click', event => {
+    if (event.target !== dialog) return;
+    const {left, right, top, bottom} = dialog.getBoundingClientRect();
+    if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) close();
+  });
   dialog.addEventListener('close',()=>document.querySelector(`.hp-repo-share-trigger[data-repo-share="${repoShareSource}"]`)?.focus());
 }
 
@@ -2888,11 +3077,10 @@ async function renderOverview(apiData) {
   if (apiData && apiData.services) {
     lastSvc = { ok: apiData.services.filter(s => !s.paused).length, total: apiData.services.length };
   }
-  const d = await fetchGoalsData();
+  const d = BOOT.static ? BOOT.goalsData : await fetchGoalsData();
   const goals = (d && d.goals) || [];
   const events = (d && d.events) || [];
-  if (BOOT.static) renderSnapshotRepositories(withLatestStaticPublishCommit(events));
-  else loadRecentRepositories();
+  if (!BOOT.static) loadRecentRepositories();
   const alerts = goalAlerts(goals).filter(a => !ignoredSet().has(a.key));
   const nRun = goals.filter(g => g.light === "active" || g.light === "retry").length;
   const nBad = goals.filter(g => g.light === "paused" || g.light === "lost" || g.stalled).length;
@@ -2909,7 +3097,7 @@ async function renderOverview(apiData) {
 
   // 渲染首页工作台活动流与 PVE 虚拟机
   loadVms();
-  renderHomeActivityLog(events, goals);
+  if (!BOOT.static) renderHomeActivityLog(events, goals);
 }
 function renderHomeTiles(services) {
   const el = $("hp-tiles");
@@ -3223,12 +3411,16 @@ async function renderActivityPage() {
   if (prState().tab === 'tasks') { tmuxInitSubnav(); renderTmuxPage(); return; }
   const ap = $("activity-page");
   if (ap) ap.hidden = false;
+  if (BOOT.static) { renderPublicFeed(true); return; }
+  renderActivityFeed(await fetchGoalsData());
+}
+function renderActivityFeed(d) {
   const container = $("activity-body");
   if (!container) return;
-  const d = await fetchGoalsData();
   if (!d) {
     container.innerHTML = `<div class="gempty t-red">${escHtml(t("act_load_failed"))}<button class="btn" type="button" id="act-retry">${escHtml(t("refresh"))}</button></div>`;
     $("act-retry")?.addEventListener("click", async () => {
+      if (BOOT.static) return schedulePublicGithub(true);
       container.innerHTML = `<div class="gempty">${escHtml(t("a_loading"))}</div>`;
       await fetchGoalsData(true);
       renderActivityPage();
@@ -3241,11 +3433,6 @@ async function renderActivityPage() {
   const start = latestTs ? new Date(latestTs * 1000) : null;
   if (start) { start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - 6); }
   const activityEvents = start ? eligibleEvents.filter(e => Number(e.ts) * 1000 >= start.getTime()) : eligibleEvents;
-  if (!activityEvents.length) {
-    container.innerHTML = `<div class="gempty">${escHtml(t("act_empty"))}</div>`;
-    return;
-  }
-
   // 计数更新
   const nAll = activityEvents.length;
   const nCommit = activityEvents.filter(e => e.kind === "commit").length;
@@ -4783,6 +4970,14 @@ document.addEventListener("keydown", (e) => {
 const TOUCH = ("ontouchstart" in window) || navigator.maxTouchPoints > 0;
 const mqMobile = window.matchMedia("(max-width: 768px)");
 const isMobile = () => mqMobile.matches;
+const mobileTabs = [0, 1, 2, 3, 4];
+if (BOOT.static) {
+  document.documentElement.classList.add('app-static');
+  const extensionsTab = document.querySelector('#tabbar [data-p="4"]');
+  extensionsTab?.setAttribute('aria-label', t('tab_extensions'));
+  const label = extensionsTab?.querySelector('.tlabel');
+  if (label) label.textContent = t('tab_extensions');
+}
 const haptic = (ms) => {
   try {
     if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return;
@@ -4796,8 +4991,9 @@ const PAGE_GROUPS = [
   ["#activity-page"],
   ["#agents-page"],
   ["#usage-page"],
-  ["#extensions-page"],
+  ["#extensions-page", "#mobile-public-more"],
 ];
+const mobileScroll = new Map();
 let pagesHomeOrder = null, pgWrappers = null, trackEl = null, headerHome = null;
 function placeHeader(mobile) {
   // 移动端: header 移入 main 顶部 → 随内容滚出视口(不固定); 桌面: 放回 body 原位(同为静态, 随文档滚动)。
@@ -4814,7 +5010,9 @@ function placeHeader(mobile) {
 function regroupPages() {
   placeHeader(mqMobile.matches);
   if (!mqMobile.matches) {
-    if (pagesHomeOrder) { // 桌面: 按原顺序放回 #pages, 撤掉轨道
+    if (trackEl && pagesHomeOrder) { // 桌面: 按原顺序放回 #pages, 撤掉轨道
+      const more = $('mobile-public-more');
+      if (more) more.hidden = true;
       pagesHomeOrder.forEach(el => pages.appendChild(el));
       if (trackEl) { trackEl.remove(); trackEl = null; }
       pgWrappers = null;
@@ -4850,13 +5048,13 @@ mqMobile.addEventListener("change", () => {
     const currentIndex = CATS.findIndex(x => x[0] === curCat);
     setPage(currentIndex >= 0 ? currentIndex : page, { route: false, force: true });
   } else setCat(CATS[page]?.[0] || curCat, false);   // 切回桌面: 恢复选中分类的过滤
+  applyThemeMeta();
 });
 // --- 分页(概览/活动/Tmux/Agent/服务) ---
 const pages = $("pages");
 const N_PAGES = PAGE_GROUPS.length;
 const PAGE_W = 100 / N_PAGES;   // 轨道宽 500%, 每页位移 = 轨道的 1/5
 var page = 0;   // var: 挂到 window, 便于外部调试/测试读取
-function pageLabels() { return CATS.map(([, label]) => t(label)); }
 function applyPagesX(withTransition) {
   const tr = trackEl; // 移动端才有轨道
   if (!tr) return;
@@ -4865,7 +5063,10 @@ function applyPagesX(withTransition) {
   // 每页各自高度: 轨道高度跟随当前页内容(flex 容器默认拉伸到最高页 = 高页拖矮页)
   const cur = tr.children[page];
   // P0-1: rect 含 .pg padding-bottom(底栏预留)且无取整截断, 比 scrollHeight 精确
-  if (cur) tr.style.height = Math.ceil(cur.getBoundingClientRect().height) + "px";
+  if (cur) {
+    const height = Math.ceil(cur.getBoundingClientRect().height) + 'px';
+    if (tr.style.height !== height) tr.style.height = height;
+  }
   if (!withTransition) requestAnimationFrame(() => tr.classList.remove("stick"));
 }
 
@@ -4878,31 +5079,37 @@ let trackRO = null;
 function watchPageHeights() {
   if (trackRO) { trackRO.disconnect(); trackRO = null; }
   if (!trackEl || !pgWrappers || !("ResizeObserver" in window)) return;
-  trackRO = new ResizeObserver(() => remeasureTrack());
+  trackRO = new ResizeObserver(() => requestAnimationFrame(remeasureTrack));
   pgWrappers.forEach(w => trackRO.observe(w));
 }
 // 字体加载完成与整页资源 load 后各补测一次(RO 兜底其余异步时机)
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(remeasureTrack);
 window.addEventListener("load", remeasureTrack);
-function setPage(i, opts) {
-  i = Math.max(0, Math.min(N_PAGES - 1, i));
-  const first = (opts && opts.first) === true;
-  if (!first) {
-    haptic(8);
-    console.log("[svc-dashboard] page -> " + i + " " + pageLabels()[i]);
-  }
-  const changed = i !== page || first || opts?.force;
+function setPage(i, opts = {}) {
+  if (!mobileTabs.includes(i)) i = 0;
+  const previous = page;
+  const changed = i !== previous || opts.first || opts.force;
+  const scroller = document.querySelector('main');
+  if (i !== previous && !opts.first) mobileScroll.set(previous, scroller.scrollTop);
+  if (i !== previous && !opts.first) haptic(8);
   page = i;
   curCat = CATS[i][0];
-  if (opts?.route !== false) saveDashboardRoute(curCat);
+  if (opts.route !== false) saveDashboardRoute(curCat);
   syncConnbarVisibility();
-  applyPagesX(true);
-  document.querySelectorAll("#tabbar .tab").forEach(b => b.classList.toggle("active", +b.dataset.p === i));
-  const tb = $("tabbar");
-  if (tb) tb.classList.remove("tabbar-hidden");
+  const title = $('mobile-page-title');
+  if (title) title.textContent = t(CATS[i][1]);
+  document.documentElement.dataset.mobilePage = curCat;
+  pgWrappers?.forEach((wrapper, index) => { wrapper.inert = index !== i; });
+  document.querySelectorAll('#tabbar .tab').forEach(button => {
+    const active = Number(button.dataset.p) === i;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
   if (changed) activatePage(i);
-  // 页面内容异步变化后(骨架→数据/折叠展开)重测高度
-  requestAnimationFrame(() => applyPagesX(false));
+  applyPagesX(true);
+  if (i !== previous) scroller.scrollTop = opts.restoreScroll ? (mobileScroll.get(i) ?? 0) : 0;
+  schedulePublicGithub();
 }
 function activatePage(i) {
   if (i === 0) { requestAnimationFrame(drawChart); refreshHomeUsage(); refreshGithubHeatmap(); if (!BOOT.static) refreshHomeQuotas(true); }
@@ -4915,55 +5122,19 @@ function activatePage(i) {
   if (i === 3) initUsagePage();
   if (i === 4) loadExtensions();
 }
-document.addEventListener("click", (e) => {
-  const b = e.target.closest("#tabbar .tab");
-  if (b) {
-    const tb = $("tabbar");
-    if (tb) tb.classList.remove("tabbar-hidden");
-    setPage(+b.dataset.p);
-    return;
-  }
+$('tabbar')?.addEventListener('click', event => {
+  const button = event.target.closest('.tab');
+  if (!button) return;
+  const index = Number(button.dataset.p);
+  if (page === index) document.querySelector('main').scrollTo({top: 0});
+  else setPage(index, {restoreScroll: true});
 });
-
-// --- 手机端导航栏随滚动自动隐藏/显现 (下滑隐藏留出全屏视野，上滑浮现) ---
-(function initTabbarAutoScroll() {
-  const main = document.querySelector("main");
-  const tabbar = document.getElementById("tabbar");
-  if (!tabbar) return;
-  let lastY = 0;
-  let ticking = false;
-
-  const onScroll = (currentY) => {
-    const diff = currentY - lastY;
-    if (diff > 12 && currentY > 50) {
-      tabbar.classList.add("tabbar-hidden");
-    } else if (diff < -8 || currentY <= 25) {
-      tabbar.classList.remove("tabbar-hidden");
-    }
-    lastY = Math.max(0, currentY);
-    ticking = false;
-  };
-
-  if (main) {
-    main.addEventListener("scroll", () => {
-      if (!ticking) {
-        requestAnimationFrame(() => onScroll(main.scrollTop));
-        ticking = true;
-      }
-    }, { passive: true });
-  }
-
-  window.addEventListener("scroll", () => {
-    if (!ticking) {
-      requestAnimationFrame(() => onScroll(window.scrollY || document.documentElement.scrollTop));
-      ticking = true;
-    }
-  }, { passive: true });
-})();
 
 // --- 手机端左右滑动切换卡片 (Swipe to Switch Page / Tab) ---
 (function initSwipeToChangePage() {
   const touchCapable = ("ontouchstart" in window) || navigator.maxTouchPoints > 0;
+  // The published tab set is intentionally sparse. Keep swipes for the full
+  // private app, but leave horizontal scroll and browser gestures to the public page.
   if (!touchCapable) return;
 
   let startX = 0, startY = 0, startTime = 0;
@@ -4989,7 +5160,7 @@ document.addEventListener("click", (e) => {
     if (!isMobile() || !trackEl || e.touches.length !== 1) return;
     const target = e.target;
     // 忽略输入交互与弹窗
-    if (target.closest("input, textarea, select, [contenteditable='true'], .modal-content, .lightbox")) return;
+    if (!target.closest('#pages') || target.closest("input, textarea, select, [contenteditable='true'], button, a, dialog, [role=dialog], .modal-content, .lightbox")) return;
 
     startX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
@@ -5433,8 +5604,9 @@ function rtMatch(a, f) {
   return true;
 }
 
-let curAgentTab = BOOT.static ? "runtimes" : "routing";
+let curAgentTab = "routing";
 let curMagpiePeriod = "today";
+let curQuotaMode = "remain";
 let curAccountMasked = true;
 let curMagpieData = null;
 let curMagpieRoutingData = null;
@@ -5772,25 +5944,339 @@ function bindTrendInteraction() {
     if (trendGeom && trendIndex < 0) trendShow(trendGeom.series.length - 1);
   });
 }
+function renderSparkline(points) {
+  if (!points || points.length < 2) {
+    return `
+      <svg class="mp-sparkline-svg" viewBox="0 0 200 24" preserveAspectRatio="none">
+        <line x1="0" y1="18" x2="200" y2="18" stroke="rgba(255,255,255,0.06)" stroke-width="1" />
+        <line x1="0" y1="12" x2="200" y2="12" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="3,3" opacity="0.6" />
+      </svg>
+    `;
+  }
+  const values = points.map(p => Number(p.amount) || 0);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const range = (max - min) || 1;
+  const W = 200, H = 24, padY = 3;
+  const polyPoints = points.map((p, i) => {
+    const x = Math.round((i / (points.length - 1)) * W);
+    const y = Math.round(H - padY - ((p.amount - min) / range) * (H - padY * 2));
+    return `${x},${y}`;
+  }).join(" ");
+  return `<svg class="mp-sparkline-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><line x1="0" y1="${H-1}" x2="${W}" y2="${H-1}" stroke="rgba(255,255,255,0.06)" stroke-width="1" /><polyline fill="none" stroke="#38bdf8" stroke-width="1.8" points="${polyPoints}" /></svg>`;
+}
+
+function renderAccountRow(acc, provider, isSec = false) {
+  const isMaskedCls = curAccountMasked ? "is-masked" : "";
+  const userDisp = acc.user || (acc.balance ? "" : "API key");
+  const planDisp = acc.plan || "";
+
+  let windowsHtml = "";
+  if (acc.windows && acc.windows.length > 0) {
+    const isMultiWin = acc.windows.length > 1;
+    windowsHtml = `
+      <div class="mp-win-container" style="${isMultiWin ? '' : 'flex-direction:column;'}">
+        ${acc.windows.map(w => {
+          const usedPct = Number(w.used) || 0;
+          const remainPct = Math.max(0, Math.min(100, 100 - usedPct));
+          let valText = "";
+          let barPct = 0;
+
+          if (w.name === "Credits" || (w.display && w.display.includes("/"))) {
+            const parts = (w.display || "").split("/").map(s => parseFloat(s.trim()));
+            const fmtNum = (n) => {
+              if (n == null || isNaN(n)) return "0";
+              const num = Number(n);
+              return Number.isInteger(num) ? num.toLocaleString() : num.toFixed(2);
+            };
+            const totalLimit = fmtNum(w.limit || parts[1] || 50);
+            if (curQuotaMode === "remain") {
+              const remRaw = (w.runsOut != null) ? Number(w.runsOut) : ((parts.length === 2 && !isNaN(parts[0]) && !isNaN(parts[1])) ? Math.max(0, parts[1] - parts[0]) : (w.limit && w.amount != null ? Math.max(0, w.limit - w.amount) : null));
+              const rem = remRaw != null ? fmtNum(remRaw) : remainPct.toFixed(1);
+              valText = `${rem} / ${totalLimit} ${t("mp_credits")} · ${t("mp_view_mode_remain")} ${remainPct.toFixed(1)}%`;
+              barPct = remainPct;
+            } else {
+              valText = `${w.display || `${fmtNum(w.amount || parts[0] || 0)} / ${totalLimit}`} ${t("mp_credits")} · ${t("mp_view_mode_used")} ${usedPct.toFixed(1)}%`;
+              barPct = usedPct;
+            }
+          } else {
+            if (curQuotaMode === "remain") {
+              valText = `${t("mp_view_mode_remain")} ${remainPct >= 10 ? remainPct.toFixed(0) : remainPct.toFixed(1)}%`;
+              barPct = remainPct;
+            } else {
+              valText = `${t("mp_view_mode_used")} ${usedPct >= 10 ? usedPct.toFixed(0) : usedPct.toFixed(1)}%`;
+              barPct = usedPct;
+            }
+          }
+
+          let metaHtml = "";
+          if (w.resetsAt) {
+            const dateStr = fmtResetDate(w.resetsAt);
+            const relStr = fmtRelTime(w.resetsAt);
+            let paceStr = "";
+            if (w.holds && w.holds.since) {
+              const s = new Date(w.holds.since).getTime();
+              const e = new Date(w.resetsAt).getTime();
+              const n = Date.now();
+              if (e > s && n >= s) {
+                const elRatio = (n - s) / (e - s);
+                const pace = Math.round((usedPct / 100 - elRatio) * 100);
+                paceStr = ` · ${t("mp_pace", { n: (pace >= 0 ? "+" : "") + pace })}`;
+              }
+            }
+            metaHtml += `<span>重置于 ${dateStr} · ${relStr}${paceStr}</span>`;
+          }
+          if (w.holds && w.holds.tokens) {
+            const tokStr = t("mp_window_tokens", { n: fmtTokens(w.holds.tokens) });
+            const costStr = w.holds.cost ? ` · ${t("mp_window_cost", { n: w.holds.cost.toFixed(2) })}` : "";
+            metaHtml += `<span>${tokStr}${costStr}</span>`;
+          }
+          if (w.runsOutAt) {
+            const daysLeft = Math.max(1, Math.round((new Date(w.runsOutAt).getTime() - Date.now()) / (86400 * 1000)));
+            const roStr = (w.runsOut != null) ? (Number.isInteger(Number(w.runsOut)) ? Number(w.runsOut).toLocaleString() : Number(w.runsOut).toFixed(2)) : "";
+            metaHtml += `<span>${roStr ? `${roStr} 积分 将于 ` : ""}${fmtMonthDayTime(w.runsOutAt)} 过期 · ${daysLeft} 天后</span>`;
+          }
+
+          // 与 Agent 概览额度条(hp-bucket)统一: 健康=绿, 警戒=橙, 危险=红
+          const fillCls = (curQuotaMode === "remain")
+            ? ((barPct <= 15) ? "low" : (barPct <= 50) ? "warn" : "")
+            : ((barPct >= 85) ? "low" : (barPct >= 50) ? "warn" : "");
+          const winNameDisp = (w.name === "5 hours" ? t("mp_win_5h") : w.name === "7 days" ? t("mp_win_7d") : w.name === "Credits" ? t("mp_credits") : w.name);
+
+          return `
+            <div class="mp-win-col">
+              <div class="mp-win-top">
+                <span class="mp-win-name">${escHtml(winNameDisp)}</span>
+                <span class="mp-win-val ${fillCls}">${escHtml(valText)}</span>
+              </div>
+              <div class="mp-win-track">
+                <div class="mp-win-fill ${fillCls}" style="width:${Math.max(2, Math.min(100, barPct))}%"><i class="mp-liquid-wave" aria-hidden="true"></i></div>
+              </div>
+              ${metaHtml ? `<div class="mp-win-meta">${metaHtml}</div>` : ""}
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+  }
+
+  let dailyHtml = "";
+  if (acc.daily && acc.daily.days && acc.daily.days.length > 0) {
+    const dUsed = acc.daily.days[0].used;
+    dailyHtml = `
+      <div class="mp-daily-burn">
+        <span>${t("mp_daily_used", { n: dUsed })}</span>
+        <span style="color:var(--text-dim);font-size:10px;">刚刚更新</span>
+      </div>
+    `;
+  }
+
+  let balanceHtml = "";
+  if (acc.balance != null) {
+    let statHtml = "";
+    if (acc.balanceTrend && acc.balanceTrend.runsOut) {
+      const daysLeft = Math.max(1, Math.round((new Date(acc.balanceTrend.runsOut).getTime() - Date.now()) / (86400 * 1000)));
+      statHtml = `按此速度，预计 ${daysLeft} 天后用完`;
+    }
+    balanceHtml = `
+      <div class="mp-balance-box">
+        <span class="mp-balance-lbl">${t("mp_balance")}</span>
+        <span class="mp-balance-val">${escHtml(acc.balance)}</span>
+      </div>
+      <div class="mp-trend-stat">
+        <span>${statHtml}</span>
+        <span style="color:var(--text-dim);font-size:10.5px;">刚刚更新</span>
+      </div>
+      ${renderSparkline(acc.balanceTrend ? acc.balanceTrend.points : null)}
+      <div class="mp-trend-stat" style="font-size:10.5px;color:var(--text-soft);">
+        <span><span class="mp-trend-dot"></span>${t("mp_balance")} ${escHtml(acc.balance)} ${(acc.balanceTrend && acc.balanceTrend.perDay != null && !isNaN(acc.balanceTrend.perDay)) ? `· 约每天 $${Number(acc.balanceTrend.perDay).toFixed(2)}` : ""}</span>
+      </div>
+    `;
+  }
+
+  let resetsHtml = "";
+  if (acc.resets && acc.resets.count > 0) {
+    const untilStr = acc.resets.until ? fmtMonthDayTime(acc.resets.until) : "";
+    resetsHtml = `
+      <div class="mp-reset-card-badge">
+        ${icon("retry", 12)}
+        <span>${t("mp_resets_card", { n: acc.resets.count })} ${untilStr ? `· ${untilStr}前有效` : ""}</span>
+      </div>
+    `;
+  }
+
+  let errorHtml = "";
+  if (acc.error) {
+    errorHtml = `<div class="mp-acc-error">${escHtml(acc.error)}</div>`;
+  }
+
+  return `
+    <div class="mp-account-row">
+      ${userDisp || planDisp ? `
+        <div class="mp-acc-head">
+          <span class="mp-acc-email ${isMaskedCls}" title="${escAttr(userDisp)}">${escHtml(userDisp)}</span>
+          ${planDisp ? `<span class="mp-acc-plan">${escHtml(planDisp)}</span>` : ""}
+        </div>
+      ` : ""}
+      ${windowsHtml}
+      ${balanceHtml}
+      ${dailyHtml}
+      ${resetsHtml}
+      ${errorHtml}
+    </div>
+  `;
+}
+
+function renderMagpieQuotas(quotas, container) {
+  if (!container) return;
+  if (!quotas || !quotas.length) {
+    container.innerHTML = `<div class="gempty" style="grid-column:1/-1;">${escHtml(t("mp_empty"))}</div>`;
+    return;
+  }
+  const groups = {};
+  quotas.forEach(q => {
+    const p = q.provider || "other";
+    if (!groups[p]) {
+      groups[p] = {
+        provider: p,
+        name: q.name || p,
+        items: []
+      };
+    }
+    groups[p].items.push(q);
+  });
+
+  const PROV_ORDER = ["antigravity", "agy", "dim", "codex", "grok", "kiro", "workbuddy-ai", "our-free-model", "openrouter", "deepseek"];
+  const sortedKeys = Object.keys(groups).sort((a, b) => {
+    const ia = PROV_ORDER.indexOf(a) !== -1 ? PROV_ORDER.indexOf(a) : 99;
+    const ib = PROV_ORDER.indexOf(b) !== -1 ? PROV_ORDER.indexOf(b) : 99;
+    return ia - ib;
+  });
+
+  const cardsHtml = sortedKeys.map(p => {
+    const g = groups[p];
+    const primary = g.items[0];
+    const secondaries = g.items.slice(1);
+    const hasSec = secondaries.length > 0;
+    const provIcon = (p === "antigravity" || p === "agy" ? "spark" : p === "dim" ? "cpu" : p === "codex" ? "bolt" : p === "workbuddy-ai" ? "cpu" : p === "deepseek" ? "spark" : p === "kiro" ? "spark" : p === "grok" ? "bolt" : p === "openrouter" ? "network" : "box");
+    const provCol = (p === "antigravity" || p === "agy" ? "#c084fc" : p === "dim" ? "#10b981" : p === "codex" ? "#10b981" : p === "workbuddy-ai" ? "#06b6d4" : p === "deepseek" ? "#3b82f6" : p === "kiro" ? "#8b5cf6" : p === "grok" ? "#e2e8f0" : p === "openrouter" ? "#f59e0b" : "#64748b");
+    const pDisplayName = (p === "antigravity" || p === "agy" ? "Antigravity (Gemini & Claude)" : p === "dim" ? "dim" : p === "grok" ? "Grok (SuperGrok)" : g.name);
+
+    // Show a real multiplier when the provider supplies one; otherwise use its plan tier.
+    const planLabel = String(primary.plan || '');
+    const multiplier = planLabel.match(/\b(\d+)\s*(?:x\b|×(?=\s|$))/i)?.[1];
+    const badgeLabel = multiplier ? `${multiplier}×` : planLabel;
+    const multiplierBadge = badgeLabel ? `<span class="mp-quota-multiplier" title="${escAttr(planLabel)}">${escHtml(badgeLabel)}</span>` : '';
+
+    return `
+      <div class="mp-quota-card" data-provider="${escAttr(p)}">
+        <div class="mp-quota-head">
+          <div class="mp-quota-provider" style="color:${provCol};">
+            ${renderProviderIcon(primary.icon, pDisplayName[0] || '')} <span class="mp-quota-provider-name">${escHtml(pDisplayName)}</span>
+            ${multiplierBadge}
+          </div>
+          ${hasSec ? `
+            <button class="mp-expand-btn" data-target="mp-sec-${escAttr(p)}" type="button">
+              ${escHtml(t("mp_expand_accounts", { n: secondaries.length }))}
+            </button>
+          ` : ""}
+        </div>
+        <div class="mp-primary-account">
+          ${renderAccountRow(primary, p)}
+        </div>
+        ${hasSec ? `
+          <div class="mp-secondary-accounts" id="mp-sec-${escAttr(p)}" hidden>
+            ${secondaries.map(sec => renderAccountRow(sec, p, true)).join("")}
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }).join("");
+
+  container.innerHTML = cardsHtml;
+}
+
+async function loadMagpieUsageLegacy(period = "today", force = false) {
+  if (BOOT.static && BOOT.magpieUsage) {
+    if (period === "today") return BOOT.magpieUsage;
+    return { ok: false, static: true, calls: 0, cost: 0, agents: [], models: [], series: [] };
+  }
+  if (!force && magpieUsageCache[period]) {
+    return magpieUsageCache[period];
+  }
+  try {
+    const r = await tlGet(`/api/magpie/usage?period=${encodeURIComponent(period)}`);
+    if (r) {
+      magpieUsageCache[period] = r;
+      return r;
+    }
+  } catch (e) {
+    console.warn("loadMagpieUsage error:", e);
+  }
+  return magpieUsageCache[period] || { ok: false, calls: 0, cost: 0, agents: [], models: [], series: [] };
+}
+
 function renderMagpieUsage(d) {
   const el = $("agent-view-usage");
   if (!el || !d) return;
   curMagpieData = d;
-  if (!d.ok) {
-    for (const id of ["mp-kpis", "mp-timeline-chart", "mp-agents-list", "mp-models-list", "mp-accounts-grid"]) {
-      const target = $(id);
-      if (target) target.innerHTML = `<div class="gempty">${escHtml(t("a_fail", { e: "Magpie" }))}</div>`;
-    }
-    const fresh = $("mp-fresh-time");
-    if (fresh) fresh.textContent = "—";
-    return;
+
+  const kpisEl = $("mp-kpis");
+  if (kpisEl) {
+    const totalCalls = d.calls || 0;
+    const estCost = fmtCost(d.cost);
+    const totalTokens = (d.input || 0) + (d.output || 0) + (d.reasoning || 0) + (d.cache_read || 0);
+    const inTokens = d.input || 0;
+    const cacheTokens = d.cache_read || 0;
+    const cacheHit = (inTokens + cacheTokens > 0)
+      ? ((cacheTokens / (inTokens + cacheTokens)) * 100).toFixed(1) + "%"
+      : "—";
+    const avgTtft = (d.timed && d.timed > 0)
+      ? fmtLatency(d.ttft_ms / d.timed)
+      : "—";
+
+    kpisEl.innerHTML = `
+      <div class="agent-kpi-card mp-kpi-card">
+        <div class="agent-kpi-val mp-kpi-val" style="color:var(--c-blue);">${totalCalls.toLocaleString()}</div>
+        <div class="agent-kpi-lbl">${escHtml(t("mp_kpi_calls"))}</div>
+        <div class="mp-kpi-sub">${d.errors ? `<span style="color:var(--c-red);">${d.errors} ${escHtml(t("mp_errors"))}</span>` : `<span style="color:var(--c-green);">100% OK</span>`}</div>
+      </div>
+      <div class="agent-kpi-card mp-kpi-card">
+        <div class="agent-kpi-val mp-kpi-val" style="color:var(--c-green);">${estCost}</div>
+        <div class="agent-kpi-lbl">${escHtml(t("mp_kpi_cost"))}</div>
+        <div class="mp-kpi-sub">${d.unpriced ? `${d.unpriced} unpriced` : "USD"}</div>
+      </div>
+      <div class="agent-kpi-card mp-kpi-card">
+        <div class="agent-kpi-val mp-kpi-val">${fmtTokens(totalTokens)}</div>
+        <div class="agent-kpi-lbl">${escHtml(t("mp_kpi_tokens"))}</div>
+        <div class="mp-kpi-sub" title="${escAttr(t("mp_tokens_sub", { inp: fmtTokens(d.input), out: fmtTokens(d.output), rea: fmtTokens(d.reasoning), cac: fmtTokens(d.cache_read) }))}">
+          ↓${fmtTokens(d.input)} · ↑${fmtTokens(d.output)} · ⚡${fmtTokens(d.reasoning)}
+        </div>
+      </div>
+      <div class="agent-kpi-card mp-kpi-card">
+        <div class="agent-kpi-val mp-kpi-val" style="color:var(--c-violet);">${cacheHit}</div>
+        <div class="agent-kpi-lbl">${escHtml(t("mp_kpi_cache_hit"))}</div>
+        <div class="mp-kpi-sub">Hit ${fmtTokens(cacheTokens)}</div>
+      </div>
+      <div class="agent-kpi-card mp-kpi-card">
+        <div class="agent-kpi-val mp-kpi-val" style="color:var(--c-orange);">${avgTtft}</div>
+        <div class="agent-kpi-lbl">${escHtml(t("mp_kpi_ttft"))}</div>
+        <div class="mp-kpi-sub">${d.timed || 0} samples</div>
+      </div>
+    `;
   }
 
-  const kpisEl=$("mp-kpis");if(kpisEl)kpisEl.innerHTML=magpieKpisHtml(d);
+  const quotaGrid = $("mp-quota-grid");
+  if (quotaGrid) {
+    renderMagpieQuotas(d.quotas || [], quotaGrid);
+  }
 
-
+  // The card plots cost for every period; name it for what it shows, and let
+  // renderUsageTrend own the whole chart (hover guide, tooltip, keyboard).
   const trendTitle = $("mp-trend-title");
-  if (trendTitle) trendTitle.textContent = t("mp_spend_trend");
+  if (trendTitle) {
+    trendTitle.textContent = t("mp_spend_trend");
+  }
   const trendSub = $("mp-chart-summary");
   if (trendSub) {
     trendSub.textContent = `${(d.calls || 0).toLocaleString()} reqs · ${fmtCost(d.cost)}`;
@@ -5819,7 +6305,7 @@ function renderMagpieUsage(d) {
             <div class="mp-track">
               <div class="mp-track-fill" style="width:${pct}%;"></div>
             </div>
-            <div class="mp-item-header" style="font-size:var(--agent-font-meta);color:var(--text-dim);">
+            <div class="mp-item-header" style="font-size:11px;color:var(--text-dim);">
               <span>${fmtTokens(totalTokens)} tk (${fmtTokens(a.input)} in / ${fmtTokens(a.output)} out)</span>
               <span>${a.timed ? `TTFT ${fmtLatency(a.ttft_ms / a.timed)}` : ""} ${a.errors ? `· <span style="color:var(--c-red);">${a.errors} err</span>` : ""}</span>
             </div>
@@ -5852,7 +6338,7 @@ function renderMagpieUsage(d) {
             <div class="mp-track">
               <div class="mp-track-fill" style="width:${pct}%;background:var(--c-violet);"></div>
             </div>
-            <div class="mp-item-header" style="font-size:var(--agent-font-meta);color:var(--text-dim);">
+            <div class="mp-item-header" style="font-size:11px;color:var(--text-dim);">
               <span>${escHtml(m.sub || m.provider || "")}</span>
               <span>${fmtTokens(totalTokens)} tk · ${spd !== "—" ? spd : `TTFT ${fmtLatency(m.ttft_ms / (m.timed || 1))}`}</span>
             </div>
@@ -5891,7 +6377,7 @@ function renderMagpieUsage(d) {
   const freshEl = $("mp-fresh-time");
   if (freshEl && d.fetched_at) {
     const dateStr = new Date(d.fetched_at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    freshEl.textContent = `${d.stale ? "⚠ " : ""}Updated ${dateStr}`;
+    freshEl.textContent = `Updated ${dateStr}`;
   }
 }
 
@@ -5901,8 +6387,14 @@ async function refreshMagpieUsage(force = false) {
   const kpis = $("mp-kpis");
   if(kpis && !kpis.children.length) kpis.innerHTML=`<div class="gempty mp-loading">${escHtml(t("a_loading"))}</div>`;
   const requestedPeriod = curMagpiePeriod;
-  const d = await loadMagpieUsage(requestedPeriod, force);
+  const dataPromise = loadMagpieUsage(requestedPeriod, force);
+  const snapshotPromise = BOOT.static ? loadStaticMagpieSnapshot(force) : Promise.resolve(null);
+  const [d, snapshot] = await Promise.all([dataPromise, snapshotPromise]);
   if(curMagpiePeriod === requestedPeriod) renderMagpieUsage(d);
+  if(curMagpiePeriod === requestedPeriod) {
+    const quotas = BOOT.static ? (snapshot?.quotas || BOOT.homeQuotas || []) : (d?.quotas || []);
+    renderMagpieQuotas(Array.isArray(quotas) ? quotas : [], $("mp-quota-grid"));
+  }
 }
 
 async function loadMagpieRouting(force = false) {
@@ -6118,7 +6610,8 @@ function renderStaticRoutingGroups(host) {
     host.innerHTML = `<p class="gempty">${escHtml(t('mp_snapshot_empty'))}</p>`;
     return;
   }
-  if (host.firstElementChild?.classList.contains('mp-group-preview')) return;
+  if (host.magpieGroupPreview === groups) return;
+  host.magpieGroupPreview = groups;
   const modes = t('mp_group_modes').split('|');
   const modeIds = ['', 'order', 'drain', 'rotate', 'usage', 'pace', 'free', 'fast', 'cheap', 'expiring', 'weight', 'manual'];
   const number = n => Number(n).toLocaleString(LOCALE_TAG);
@@ -6146,31 +6639,24 @@ function renderStaticRoutingGroups(host) {
 async function ensureNativeMagpie(view,refresh=false) {
   const routing = view === 'routing';
   const groups = view === 'groups';
-  const host=$(routing?'agent-view-routing':groups?'agent-view-groups':'agent-view-magpie-usage');if(!host)return;
+  const sessions = view === 'sessions';
+  const host=$(routing?'agent-view-routing':groups?'agent-view-groups':sessions?'agent-view-sessions':'agent-view-magpie-usage');if(!host)return;
   if (groups && (BOOT.static || BOOT.readonly)) {
     renderStaticRoutingGroups(host);
     return;
   }
   if (BOOT.static && routing) {
+    if (!host.firstElementChild) {
+      const requests = document.createElement('div'), config = document.createElement('div');
+      requests.id = 'rt';
+      config.id = 'rtMore';
+      host.append(requests, config);
+    }
     renderMagpieRouting(BOOT.magpieRouting || {ok:false,routes:[],totals:{}});
     return;
   }
-  if (groups && !authState.authenticated) {
-    nativeMagpieViews.groups?.magpieDispose?.();
-    delete nativeMagpieViews.groups;
-    if (!host.querySelector('[data-group-login]')) {
-      host.innerHTML = `<div class="gempty">${escHtml(t('auth_required'))} <button class="btn" data-group-login type="button">${escHtml(t('btn_login'))}</button></div>`;
-      const button = host.querySelector('[data-group-login]');
-      if (button) button.onclick = async () => {
-        button.disabled = true;
-        try { await requestAuth('login'); if (curAgentTab === 'groups') ensureNativeMagpie('groups'); }
-        catch (_) { uiNotice(t('auth_unavailable')); }
-        finally { button.disabled = false; }
-      };
-    }
-    return;
-  }
-  if (BOOT.static && !(view==='routing'?BOOT.magpieNativeHasRouting:BOOT.magpieNativeHasUsage)) {
+  const snapshot = BOOT.static ? await loadStaticMagpieSnapshot(refresh) : null;
+  if (BOOT.static && !snapshot) {
     if (view==='usage') {
       const data=BOOT.magpieUsagePeriods?.all?.ok?BOOT.magpieUsagePeriods.all:BOOT.magpieUsage;
       if (data?.ok && (data.calls || data.agents?.length || data.models?.length)) {
@@ -6182,23 +6668,22 @@ async function ensureNativeMagpie(view,refresh=false) {
     host.innerHTML=`<div class="gempty">${escHtml(staticMagpieEmpty())}</div>`;
     return;
   }
-  let snapshot = null;
-  if (BOOT.static && view === 'usage') {
-    snapshot = await loadStaticMagpieSnapshot();
-    if (!snapshot) {
-      host.innerHTML = `<div class="gempty">${escHtml(staticMagpieEmpty())}</div>`;
-      return;
-    }
-  }
   let component=nativeMagpieViews[view];
   if(!component){
     component=document.createElement('section');component.className='magpie-native-view';component.id='magpie-native-'+view;
-    component.setAttribute('aria-label',t(routing?'agent_sub_routing':groups?'agent_sub_groups':'agent_sub_magpie_usage'));
+    component.setAttribute('aria-label',t(routing?'agent_sub_routing':groups?'agent_sub_groups':sessions?'usage_sessions':'agent_sub_magpie_usage'));
     component.textContent=t('a_loading');
     nativeMagpieViews[view]=component;host.replaceChildren(component);
-    component.magpieReady=window.mountSvcMagpie(component,{view:routing?'routing':view,groupEditor:groups,lang:LANG,theme:nativeMagpieTheme(),snapshot}).then(()=>{nativeMagpiePost(component,{type:'svc-magpie-active',active:!!component.getClientRects().length});}).catch(error=>{component.textContent=t('a_fail',{e:error.message});console.error(error);});
     new IntersectionObserver(entries=>{for(const entry of entries)nativeMagpiePost(component,{type:'svc-magpie-active',active:entry.isIntersecting});}).observe(component);
-  }else if(refresh && component.magpieReload)component.magpieReady=component.magpieReload();
+  }
+  if (!component.magpieReady || (BOOT.static && component.magpieSnapshot !== snapshot)) {
+    if (BOOT.static) {
+      // The vendored snapshot bootstrap reads this value when each view mounts.
+      window.SVC_MAGPIE_SNAPSHOT = snapshot;
+      component.magpieSnapshot = snapshot;
+    }
+    component.magpieReady=window.mountSvcMagpie(component,{view:routing?'routing':view,groupEditor:groups,lang:LANG,theme:nativeMagpieTheme()}).then(()=>{nativeMagpiePost(component,{type:'svc-magpie-active',active:!!component.getClientRects().length});}).catch(error=>{component.textContent=t('a_fail',{e:error.message});console.error(error);});
+  } else if (!BOOT.static && refresh && component.magpieReload) component.magpieReady=component.magpieReload();
   return component.magpieReady;
 }
 window.addEventListener('pagehide',()=>Object.values(nativeMagpieViews).forEach(view=>view.magpieDispose?.()));
@@ -6443,8 +6928,249 @@ async function refreshMagpieProviders(force = false) {
 }
 
 
+// Masking reads only aggregate fields. Never interpolate snapshot strings except
+// canonical calendar days, and never fall back to an unmapped ID as a label.
+const maskingAgentLabels = {
+  pi: 'Pi', omp: 'omp', openai: 'OpenAI', claude: 'Claude', codex: 'Codex',
+  opencode: 'OpenCode', gemini: 'Gemini', hermes: 'Hermes', 'mister-morph': 'Mister Morph',
+  'python-urllib': 'Python urllib', cindy: 'Cindy', other: null,
+};
+const maskingProviderLabels = {
+  codex: 'ChatGPT', 'coding-tu-zi': 'coding-tu-zi', 'opencode-go': 'OpenCode Go',
+  'opencode-zen': 'OpenCode Zen', deepseek: 'DeepSeek', openrouter: 'OpenRouter', kiro: 'Kiro',
+  grok: 'Grok', 'workbuddy-ai': 'WorkBuddy AI', workbuddy: 'WorkBuddy', antigravity: 'Antigravity',
+  anthropic: 'Anthropic', openai: 'OpenAI', gemini: 'Gemini', qoder: 'Qoder', zcode: 'ZCode', other: null,
+};
+const maskingCategories = new Set(['secret', 'personal', 'other']);
+const maskingMethods = new Set(['rule', 'model']);
+const maskingCount = n => Number.isSafeInteger(n) && n >= 0;
+const maskingNumber = n => maskingCount(n) ? n.toLocaleString(LOCALE_TAG) : '—';
+const maskingText = key => escHtml(t('masking_' + key));
+const maskingLabel = (labels, id) => id === 'other' ? maskingText('cat_other') : escHtml(labels[id]);
+const maskingEmpty = key => `<p class="gempty" role="status">${maskingText(key)}</p>`;
+const maskingState = { period: '7', data: null, loaded: false, pending: null };
+
+function maskingDay(day) {
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const date = new Date(day + 'T00:00:00Z');
+  return Number.isFinite(+date) && date.toISOString().slice(0, 10) === day ? date : null;
+}
+
+function maskingRows(rows, known, valid) {
+  const seen = new Set();
+  return (Array.isArray(rows) ? rows : []).filter(row => {
+    if (typeof row?.id !== 'string' || !known(row.id) || !valid(row) || seen.has(row.id)) return false;
+    seen.add(row.id);
+    return true;
+  });
+}
+
+const maskingAgentIcons = {pi:'pi', omp:'omp', openai:'openai', codex:'codex-color', claude:'claude-color', opencode:'opencode', gemini:'gemini-color', hermes:'hermes'};
+const maskingProviderIcons = {codex:'codex-color', 'opencode-go':'opencode', 'opencode-zen':'opencode', deepseek:'deepseek-color', openrouter:'openrouter', kiro:'kiro-color', grok:'xai', 'workbuddy-ai':'workbuddy-color', workbuddy:'workbuddy-color', antigravity:'antigravity-color', anthropic:'claude-color', openai:'openai', gemini:'gemini-color', qoder:'qoder'};
+const maskingMonoIcons = new Set(['pi','omp','openai','opencode','openrouter','xai','hermes','qoder']);
+const maskingCompact = new Intl.NumberFormat(LOCALE_TAG, { notation: 'compact', maximumFractionDigits: 1 });
+
+function maskingBadge(id, icons) {
+  const source = Object.hasOwn(icons, id) ? icons[id] : null;
+  return `<span class="masking-badge" aria-hidden="true">${source
+    ? `<img class="${maskingMonoIcons.has(source) ? 'mono' : ''}" src="/static/icons/${source}.svg" alt="">`
+    : icon(id === 'coding-tu-zi' ? 'spark' : 'box', 16)}</span>`;
+}
+
+function maskingFlowSide(key, rows, labels, icons) {
+  const entries = maskingRows(rows, id => Object.hasOwn(labels, id), row => maskingCount(row.count) && row.count > 0)
+    .sort((a, b) => b.count - a.count);
+  const visible = entries.slice(0, 3).map(({id, count}) => ({ id, count, label: maskingLabel(labels, id) }));
+  const rest = entries.slice(3);
+  if (rest.length) visible.push({count: rest.reduce((n, row) => n + row.count, 0),
+    label: maskingText('cat_other') + ` · ${maskingNumber(rest.length)}`});
+  const html = `<ul class="masking-flow-side" aria-label="${maskingText(key)}">${visible.map(({id, label, count}) => `
+    <li title="${label} · ${maskingNumber(count)}">${id ? maskingBadge(id, icons) : '<span class="masking-badge-space"></span>'}
+      <span class="masking-node-text"><span>${label}</span><small>${maskingCompact.format(count)}</small></span></li>`).join('')}</ul>`;
+  return {visible, html};
+}
+
+// Port the native Masking card's hairline bundles and bounded dot→square motion.
+// Each half uses its own aggregate totals; never join an agent to a provider.
+function maskingWires(from, to, animate) {
+  const H = 208, W = 400, mid = W / 2, rowH = 46;
+  const max = Math.max(1, ...from.map(row => row.count), ...to.map(row => row.count));
+  const curve = (x0, y0, x1, y1) => `M${x0},${y0} C${(x0+x1)/2},${y0} ${(x0+x1)/2},${y1} ${x1},${y1}`;
+  const bundle = (rows, out) => {
+    const sizes = rows.map(row => Math.max(1, Math.round(18 * row.count / max)));
+    const total = sizes.reduce((a, b) => a + b, 0);
+    let j = 0;
+    const paths = [], particles = [];
+    rows.forEach((row, i) => {
+      const y = (H - rows.length * rowH) / 2 + (i + .5) * rowH;
+      for (let q = 0; q < sizes[i]; q++, j++) {
+        const at = total > 1 ? H * (.24 + .52 * j / (total - 1)) : H / 2;
+        const end = y + (q - (sizes[i] - 1) / 2) * 1.65;
+        const d = out ? curve(mid, at, W, end) : curve(0, end, mid, at);
+        paths.push(`<path class="masking-wire${out ? ' out' : ''}${sizes[i] === 1 ? ' one' : ''}" d="${d}" pathLength="1"/>`);
+        if (!animate || q !== (sizes[i] >> 1)) continue;
+        const dur = 1.7 + i * .4, dots = 1 + Math.round(2 * row.count / max);
+        for (let k = 0; k < dots; k++) {
+          const begin = ((out ? 1.4 : .25) + i * .14 + k * dur / dots).toFixed(2) + 's';
+          const timing = `dur="${dur}s" begin="${begin}" repeatCount="2"`;
+          particles.push(`<rect class="masking-particle${out ? ' out' : ''}" x="-2.2" y="-2.2" width="4.4" height="4.4" rx="${out ? .6 : 2.2}" opacity="0">
+            <animateMotion path="${d}" ${timing}/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.1;.84;1" ${timing}/></rect>`);
+        }
+      }
+    });
+    return {paths, particles};
+  };
+  const incoming = bundle(from, false), outgoing = bundle(to, true);
+  return `<div class="masking-wire-field${animate ? ' is-moving' : ''}" aria-hidden="true">
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <path class="masking-spine" d="M${mid} 0V${H}"/>
+      ${Array.from({length:12}, (_,i) => `<path class="masking-tick" d="M${mid-3} ${i*18}h6"/>`).join('')}
+      ${incoming.paths.join('')}${outgoing.paths.join('')}
+      ${animate ? `<rect class="masking-scan" x="${mid-1}" y="0" width="2" height="18" rx="1"/>` : ''}
+      ${incoming.particles.join('')}${outgoing.particles.join('')}
+    </svg><span class="masking-hub"><i></i></span></div>`;
+}
+
+function maskingCountUp(root, count) {
+  const target = root.querySelector('[data-masking-count]');
+  const motion = matchMedia('(prefers-reduced-motion: reduce)');
+  if (!target || !count || motion.matches) return;
+  const start = performance.now();
+  function frame(now) {
+    if (!target.isConnected) return;
+    const progress = motion.matches || !target.getClientRects().length ? 1 : Math.min(1, (now - start) / 1050);
+    target.textContent = maskingNumber(progress === 1 ? count : Math.round(count * (1 - 2 ** (-10 * progress))));
+    if (progress < 1) requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+function maskingCard(key, iconName, content) {
+  return `<section class="masking-card" aria-labelledby="masking-${key}-title">
+    <h3 id="masking-${key}-title" class="title-with-icon">${icon(iconName, 15)} ${maskingText(key)}</h3>${content}</section>`;
+}
+
+const maskingRecentKinds = new Set(['api_key', 'private_key', 'token', 'password', 'secret', 'email', 'phone', 'ip', 'address', 'name', 'person', 'other']);
+
+function renderMaskingRecent(rows) {
+  if (!Array.isArray(rows)) return maskingCard('recent', 'clock', maskingEmpty('recent_unavailable'));
+  const entries = rows.slice(0, 40).flatMap(row => {
+    const {minute, agent, provider, count, kinds} = row || {};
+    if (!Number.isSafeInteger(minute) || minute < 946684800 || minute >= 4102444800 || minute % 60 ||
+        typeof agent !== 'string' || !Object.hasOwn(maskingAgentLabels, agent) ||
+        typeof provider !== 'string' || !Object.hasOwn(maskingProviderLabels, provider) ||
+        !maskingCount(count) || !count || !Array.isArray(kinds) || !kinds.length ||
+        kinds.length > maskingRecentKinds.size || !kinds.every(kind => maskingRecentKinds.has(kind))) return [];
+    const date = new Date(minute * 1000);
+    const label = date.toLocaleString(LOCALE_TAG, {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+    const who = (id, labels, icons) => `<span class="masking-recent-who">${maskingBadge(id, icons)}<span>${maskingLabel(labels, id)}</span></span>`;
+    return `<li class="masking-recent-row">
+      <time datetime="${date.toISOString()}">${escHtml(label)}</time>
+      <span class="masking-recent-route">${who(agent, maskingAgentLabels, maskingAgentIcons)}<span>→</span>${who(provider, maskingProviderLabels, maskingProviderIcons)}</span>
+      <span class="masking-recent-kinds">${[...new Set(kinds)].map(kind => `<span>${maskingText(kind === 'other' ? 'cat_other' : kind === 'password' ? 'kind_login_phrase' : 'kind_' + kind)}</span>`).join('')}</span>
+      <b class="masking-recent-count">${escHtml(t('masking_recent_count', {n:maskingNumber(count)}))}</b>
+    </li>`;
+  });
+  return maskingCard('recent', 'clock', `<p class="masking-recent-note">${maskingText('recent_hint')}</p>${entries.length
+    ? `<ul class="masking-recent-list">${entries.join('')}</ul>`
+    : maskingEmpty(rows.length ? 'recent_unavailable' : 'recent_empty')}`);
+}
+
+function maskingTimeline(days) {
+  if (!days.length) return maskingEmpty('no_days');
+  const span = 86400000;
+  const last = +days[days.length - 1].date;
+  const first = Math.max(+days[0].date, last - Number(maskingState.period) * span);
+  const counts = new Map(days.map(row => [+row.date, row.count]));
+  const peak = Math.max(1, ...counts.values());
+  const bars = [];
+  for (let at = first; at <= last; at += span) {
+    const day = new Date(at).toISOString().slice(0, 10);
+    const count = counts.get(at);
+    bars.push(count === undefined ? '<span></span>' :
+      `<span${at === last ? ' class="latest"' : ''} title="${day} · ${maskingNumber(count)}"><i style="--bar-height:${count / peak * 100}%"></i></span>`);
+  }
+  return `<div class="masking-trend" aria-hidden="true"><div class="masking-bars">${bars.join('')}</div>
+    <div class="masking-axis"><time datetime="${new Date(first).toISOString().slice(0, 10)}">${new Date(first).toISOString().slice(5, 10)}</time>
+    ${first === last ? '' : `<time datetime="${days[days.length - 1].day}">${days[days.length - 1].day.slice(5)}</time>`}</div></div>`;
+}
+
+function renderMasking() {
+  const body = $('masking-summary'), sampled = $('masking-sampled'), state = maskingState;
+  if (!body || !sampled) return;
+  const stamp = state.data?.sampledAt;
+  const date = typeof stamp === 'number' && stamp > 0 ? new Date(stamp * 1000) : null;
+  sampled.hidden = !(date && Number.isFinite(+date));
+  sampled.innerHTML = sampled.hidden ? '' : `${maskingText('sampled')} <time datetime="${date.toISOString()}">${escHtml(date.toLocaleString(LOCALE_TAG, {
+    timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short',
+  }))}</time>`;
+  const summary = state.data?.periods?.[state.period];
+  if (sampled.hidden || !summary || !['masked', 'distinct', 'requests'].every(key => maskingCount(summary[key]))) {
+    delete body.dataset.maskingDrawn;
+    body.innerHTML = `<div class="masking-hero">${maskingEmpty(!state.loaded ? 'loading' : sampled.hidden ? 'unavailable' : 'no_period')}</div>${sampled.hidden ? '' : renderMaskingRecent(state.data?.recent)}`;
+    return;
+  }
+  const knownCategory = id => maskingCategories.has(id);
+  const categories = maskingRows(summary.categories, knownCategory, row => maskingCount(row.count)).sort((a, b) => b.count - a.count);
+  const methods = maskingRows(summary.methods, id => maskingMethods.has(id), row => maskingCount(row.count));
+  const checked = maskingRows(summary.checked, id => Object.hasOwn(maskingAgentLabels, id),
+    row => maskingCount(row.looked) && maskingCount(row.masked) && row.masked <= row.looked);
+  const days = (Array.isArray(summary.days) ? summary.days : []).flatMap(row => {
+    const date = maskingDay(row?.day);
+    return date && maskingCount(row.count) ? [{ day: row.day, date, count: row.count, requests: row.requests }] : [];
+  }).sort((a, b) => a.date - b.date).filter((row, i, all) => i === 0 || row.day !== all[i - 1].day).slice(-31);
+  const showRequests = days.some(row => maskingCount(row.requests));
+  const from = maskingFlowSide('agents', summary.agents, maskingAgentLabels, maskingAgentIcons);
+  const to = maskingFlowSide('providers', summary.providers, maskingProviderLabels, maskingProviderIcons);
+  const drawKey = `${stamp}:${state.period}`;
+  // Repeated refreshes of the same snapshot should not replay or interrupt motion.
+  if (body.dataset.maskingDrawn === drawKey) return;
+  body.dataset.maskingDrawn = drawKey;
+  const animate = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const metrics = `<dl class="masking-metrics">
+    <div class="masking-total"><dt>${maskingText('masked')}</dt><dd><span class="masking-screen-reader">${maskingNumber(summary.masked)}</span><span data-masking-count aria-hidden="true">${maskingNumber(summary.masked)}</span></dd></div>
+    ${['distinct', 'requests'].map(key => `<div class="masking-small-metric"><dt>${maskingText(key)}</dt><dd>${maskingNumber(summary[key])}</dd></div>`).join('')}</dl>`;
+  const flow = `<figure class="masking-figure">${from.visible.length || to.visible.length ?
+    `<div class="masking-flow">${from.html}${maskingWires(from.visible, to.visible, animate)}${to.html}</div>` : maskingEmpty('no_breakdown')}
+    <figcaption><b>Magpie</b> · ${maskingText('flow_hint')}</figcaption></figure>`;
+  const list = days.length ? `<table class="masking-table"><thead><tr><th scope="col">${maskingText('day')}</th><th scope="col">${maskingText('masked')}</th>
+    ${showRequests ? `<th scope="col">${maskingText('requests')}</th>` : ''}</tr></thead><tbody>${days.slice().reverse().map(row => `<tr>
+      <th scope="row"><time datetime="${row.day}">${row.day}</time></th><td>${maskingNumber(row.count)}</td>
+      ${showRequests ? `<td>${maskingNumber(row.requests)}</td>` : ''}</tr>`).join('')}</tbody></table>` : maskingEmpty('no_days');
+  const breakdown = rows => `<ul class="masking-category-list">${rows.map(({id, count}) => `
+    <li><span>${maskingText('cat_' + id)}</span><b>${maskingNumber(count)}</b></li>`).join('')}</ul>`;
+  const breakdowns = (categories.length ? breakdown(categories) : maskingEmpty('no_breakdown')) + (methods.length
+    ? `<h4 class="masking-methods-title">${maskingText('methods')}</h4>${breakdown(methods)}` : '');
+  const checks = checked.length ? `<ul class="masking-checks" aria-label="${maskingText('checked')}">${checked.map(({id, looked, masked}) => `
+    <li>${maskingBadge(id, maskingAgentIcons)}<span><b>${maskingLabel(maskingAgentLabels, id)}</b>
+    <small>${maskingText('looked')} ${maskingNumber(looked)} · ${maskingText('masked')} ${maskingNumber(masked)}</small></span></li>`).join('')}</ul>` : '';
+  body.innerHTML = `<div class="masking-hero"><div class="masking-band"><div class="masking-readings">${metrics}${maskingTimeline(days)}</div>${flow}</div>${checks}</div>
+    ${renderMaskingRecent(state.data.recent)}
+    <div class="masking-columns">${maskingCard('categories', 'spark', breakdowns)}${maskingCard('daily', 'clock', list)}</div>`;
+  if (animate) maskingCountUp(body, summary.masked);
+}
+
+async function refreshMasking(force = false) {
+  const body = $('masking-summary'), state = maskingState;
+  if (!body || $('masking-view')?.hidden) return;
+  if (state.pending) return state.pending;
+  body.setAttribute('aria-busy', 'true');
+  if (!state.loaded) renderMasking();
+  state.pending = loadStaticMagpieSnapshot(force).then(snapshot => {
+    state.data = snapshot?.masking ?? null;
+    state.loaded = true;
+  }).finally(() => {
+    state.pending = null;
+    body.setAttribute('aria-busy', 'false');
+    renderMasking();
+  });
+  return state.pending;
+}
+
 async function refreshUsagePage(force=false) {
+  if(curUsageTab==="masking")return refreshMasking(force);
   if(curUsageTab==="magpie-usage")return ensureNativeMagpie("usage",force);
+  if(curUsageTab==="sessions")return ensureNativeMagpie("sessions",force);
   return refreshMagpieUsage(force);
 }
 function initUsagePage() {
@@ -6456,9 +7182,31 @@ function initUsagePage() {
     $("mp-period-filters")?.querySelectorAll("[data-mpp]").forEach(chip=>chip.classList.toggle("active",chip.dataset.mpp===curMagpiePeriod));
   }
   const nav=$("usage-subnav");
-  const select=tab=>{curUsageTab=tab;nav.querySelectorAll('[data-utab]').forEach(b=>b.classList.toggle('active',b.dataset.utab===tab));$("agent-view-usage").hidden=tab!=="usage";$("agent-view-magpie-usage").hidden=tab!=="magpie-usage";};
-  if(!nav.dataset.bound){nav.dataset.bound="1";nav.addEventListener('click',e=>{const btn=e.target.closest('[data-utab]');if(!btn)return;select(btn.dataset.utab);saveDashboardRoute('usage');refreshUsagePage();});
-    $("btn-refresh-usage").addEventListener('click',async e=>{const btn=e.currentTarget;if(btn.disabled)return;btn.disabled=true;try{await refreshUsagePage(true);}finally{btn.disabled=false;}});
+  const select = tab => {
+    curUsageTab = tab;
+    nav.querySelectorAll('[data-utab]').forEach(button => {
+      const active = button.dataset.utab === tab;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
+    $('agent-view-usage').hidden = tab !== 'usage';
+    $('agent-view-magpie-usage').hidden = tab !== 'magpie-usage';
+    const sessionsView = $('agent-view-sessions');
+    if (sessionsView) sessionsView.hidden = tab !== 'sessions';
+    const maskingView = $('masking-view');
+    if (maskingView) maskingView.hidden = tab !== 'masking';
+  };
+  if(!nav.dataset.bound){nav.dataset.bound="1";nav.addEventListener('click',e=>{const btn=e.target.closest('[data-utab]');if(!USAGE_TABS.includes(btn?.dataset.utab))return;select(btn.dataset.utab);saveDashboardRoute('usage');refreshUsagePage();});
+    $("btn-refresh-usage").addEventListener('click',async e=>{const btn=e.currentTarget;if(btn.disabled)return;btn.disabled=true;try{if(BOOT.static && curUsageTab !== 'masking')await load(true);else await refreshUsagePage(true);}finally{btn.disabled=false;}});
+    const periods = $('masking-view')?.querySelectorAll('[data-masking-period]');
+    periods?.forEach(button => button.addEventListener('click', () => {
+      maskingState.period = button.dataset.maskingPeriod;
+      for (const choice of periods) {
+        choice.classList.toggle('active', choice === button);
+        choice.setAttribute('aria-pressed', String(choice === button));
+      }
+      renderMasking();
+    }));
   }
   const trendEl=$("mp-timeline-chart");
   if(trendEl && !trendEl.dataset.ro && window.ResizeObserver){
@@ -6575,15 +7323,18 @@ async function refreshHomeQuotas(force = false) {
     renderHomeQuotas([], false);
   } finally { homeQuotaBusy = false; }
 }
-async function refreshHomeUsage() {
+let homeUsageForcePending = false;
+async function refreshHomeUsage(force = false) {
   startHomeRoutes();
   if (BOOT.static) {
     renderHomeQuotas(BOOT.homeQuotas, false);
   } else if (!document.hidden && (isMobile() ? page === 0 : curCat === 'home')) refreshHomeQuotas();
-  const target=$("hp-usage-kpis");if(!target || homeUsageBusy || Date.now()-homeUsageAt<15000)return;
+  const target=$("hp-usage-kpis");if(!target)return;
+  if(homeUsageBusy){if(force)homeUsageForcePending=true;return;}
+  if(!force && Date.now()-homeUsageAt<15000)return;
   homeUsageBusy=true;
   try {const d=await loadMagpieUsage('today');homeUsageAt=Date.now();target.innerHTML=d?.ok?magpieKpisHtml(d):`<div class="gempty">${escHtml(t('mp_not_running'))}</div>`;}
-  finally {homeUsageBusy=false;}
+  finally {homeUsageBusy=false;if(homeUsageForcePending){homeUsageForcePending=false;queueMicrotask(()=>refreshHomeUsage(true));}}
 }
 
 async function refreshAgentsPage() {
@@ -6599,15 +7350,7 @@ async function refreshAgentsPage() {
     await refreshMagpieRouting(true);
     return;
   }
-  if (curAgentTab === "providers") {
-    await refreshMagpieProviders(true);
-    return;
-  }
-  try { renderRuntimes(await loadRuntimes(true)); }
-  catch (e) {
-    const cont = $("agent-cards-container");
-    if (cont) cont.innerHTML = esHtml("cpu", t("a_fail", { e: escHtml(e.message) }));
-  }
+  await refreshMagpieRouting(true);
 }
 
 function setupMagpieLinks() {
@@ -6628,7 +7371,6 @@ function bindAgentSubnav() {
       refreshButton.disabled=true;
       refreshButton.classList.add("loading");
       try {
-        if(curAgentTab==='runtimes' && !BOOT.static) await tlPost("/api/runtimes",{agent:"",action:"quota"});
         await refreshAgentsPage();
       } catch(e) { uiNotice(t("a_fail",{e:e.message})); }
       finally { refreshButton.disabled=false;refreshButton.classList.remove("loading"); }
@@ -6647,7 +7389,7 @@ function bindAgentSubnav() {
   }
   const tab = curAgentTab;
   subnav?.querySelectorAll("[data-atab]").forEach(btn => btn.classList.toggle("active", btn.dataset.atab === tab));
-  for (const view of ['runtimes', 'routing', 'providers', 'groups']) {
+  for (const view of ['routing', 'groups']) {
     const panel = $('agent-view-' + view);
     if (panel) panel.hidden = view !== tab;
   }
@@ -6675,6 +7417,22 @@ function bindMagpieUsageControls() {
     btnMask.classList.toggle("active", routingMaskAccounts);
     btnMask.addEventListener("click", () => {
       setGlobalAccountsMask(!routingMaskAccounts);
+    });
+  }
+
+  const quotaGrid = $("mp-quota-grid");
+  if (quotaGrid && !quotaGrid.dataset.expandBound) {
+    quotaGrid.dataset.expandBound = "1";
+    quotaGrid.addEventListener("click", e => {
+      const button = e.target.closest(".mp-expand-btn[data-target]");
+      if (!button) return;
+      const target = $(button.dataset.target);
+      if (!target) return;
+      target.hidden = !target.hidden;
+      const count = target.querySelectorAll(".mp-account-row").length;
+      button.textContent = target.hidden
+        ? t("mp_expand_accounts", {n:count})
+        : t("mp_collapse_accounts");
     });
   }
 
@@ -6929,12 +7687,6 @@ async function initAgentsPage() {
   if (BOOT.static && BOOT.magpieRouting) {
     try { renderMagpieRouting(BOOT.magpieRouting); } catch (e) {}
   }
-  if (BOOT.static && BOOT.magpieProviders) {
-    try { renderMagpieProviders(BOOT.magpieProviders); } catch (e) {}
-  }
-  if (!BOOT.static) {
-    loadMagpieProviders().catch(() => {});
-  }
   if (agentsInit) { refreshAgentsPage(); return; }
   agentsInit = true;
   if(curAgentTab === "magpie-usage") { ensureNativeMagpie("usage"); }
@@ -6942,15 +7694,8 @@ async function initAgentsPage() {
     refreshMagpieRouting().catch(() => {});
   } else if (curAgentTab === "usage") {
     refreshMagpieUsage().catch(() => {});
-  } else if (curAgentTab === "providers") {
-    refreshMagpieProviders().catch(() => {});
   } else {
-    const cards = $("agent-cards-container");
-    if (cards) cards.innerHTML = mobileSkelDiv(3);
-    try { renderRuntimes(await loadRuntimes()); }
-    catch (e) {
-      if (cards) cards.innerHTML = esHtml("cpu", t("a_fail", { e: escHtml(e.message) }));
-    }
+    refreshMagpieRouting().catch(() => {});
   }
 }
 let curAgentDetail = null;
@@ -7623,8 +8368,8 @@ function syncStaticChartReplay() {
   if (BOOT.static && chartVisible && !document.hidden && !chartReplayMotionQuery.matches && chartData().length > chartWin) {
     if (!chartReplayTimer) {
       chartReplayTimer = setInterval(() => {
-        const maxOffset = chartData().length - chartWin;
-        staticChartOffset = staticChartOffset >= maxOffset ? 0 : staticChartOffset + 1;
+        const lastOffset = chartData().length - chartWin;
+        staticChartOffset = staticChartOffset >= lastOffset ? 0 : staticChartOffset + 1;
         drawChart();
       }, 1000);
     }
@@ -7736,12 +8481,11 @@ function drawChart(now = performance.now()) {
   if (emptyEl) emptyEl.style.display = "none";
   if (winEl) winEl.textContent = t("chart_win", { n: Math.min(chartWin, all.length) });
 
-  const maxStaticOffset = Math.max(0, all.length - chartWin);
-  if (staticChartOffset > maxStaticOffset) staticChartOffset = 0;
-  const data = all.length === 1 ? [all[0], all[0]]
-    : BOOT.static ? all.slice(staticChartOffset, staticChartOffset + chartWin) : all.slice(-chartWin);
+  const maxOffset = Math.max(0, all.length - chartWin);
+  const offset = chartReplayMotionQuery.matches ? maxOffset : Math.min(staticChartOffset, maxOffset);
+  const data = BOOT.static ? all.slice(offset, offset + chartWin)
+    : all.length === 1 ? [all[0], all[0]] : all.slice(-chartWin);
   const maxL = Math.max(2, ...data.map(d => d.load || 0));
-  // 采样点不足时从右侧向前排布，防止少量点生硬拉伸横跨整屏
   const step = (w - 24) / Math.max(chartWin - 1, 1);
   const X = i => (w - 12) - (data.length - 1 - i) * step;
   // 主题色从 CSS 变量读取(getComputedStyle), 明暗主题切换即跟随
@@ -7854,7 +8598,7 @@ if (chart) {
     syncChartSampling();
     syncStaticChartReplay();
   }
-  chartReplayMotionQuery.addEventListener("change", syncStaticChartReplay);
+  chartReplayMotionQuery.addEventListener("change", () => { syncStaticChartReplay(); drawChart(); });
   document.addEventListener("visibilitychange", () => { syncChartSampling(); syncStaticChartReplay(); });
   requestAnimationFrame(drawChart);
   setTimeout(drawChart, 150);
@@ -7871,7 +8615,7 @@ if (chart) {
     const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX,
                          e.touches[0].clientY - e.touches[1].clientY);
     const win = Math.round(Math.max(4, Math.min(24, pinch.win * pinch.d / d)));
-    if (win !== chartWin) { chartWin = win; drawChart(); }
+    if (win !== chartWin) { chartWin = win; staticChartOffset = 0; syncStaticChartReplay(); drawChart(); }
   }, { passive: false });
   chart.addEventListener("touchend", () => { if (pinch) { pinch = null; haptic(8); } }, { passive: true });
 }
@@ -7890,6 +8634,7 @@ document.addEventListener("visibilitychange", () => {
 const MOBILE_REFRESH_SEC = 30;
 let autoSec = AUTO;
 function applyAutoSec() {
+  if (BOOT.static) return;
   const sec = isMobile() ? MOBILE_REFRESH_SEC : AUTO;
   if (sec !== autoSec) {
     autoSec = sec;
@@ -7899,7 +8644,7 @@ function applyAutoSec() {
   }
 }
 mqMobile.addEventListener("change", applyAutoSec);
-let autoTimer = setInterval(autoTick, autoSec * 1000);
+let autoTimer = BOOT.static ? null : setInterval(autoTick, autoSec * 1000);
 function autoTick() {
   if (BOOT.static) return;
   if (autoOn && !autoLocked && !document.hidden) {  // 长按锁定时 30s 自动刷新完全停止
@@ -7910,12 +8655,12 @@ function autoTick() {
 }
 applyAutoSec();
 
-// Activity has its own cadence: the general refresh only reloads system data.
-setInterval(() => {
+// Static pages use the shared GitHub freshness scheduler.
+if (!BOOT.static) setInterval(() => {
   if (document.hidden || (isMobile() ? page !== 1 : curCat !== 'activity')) return;
   if (prState().tab !== 'feed') return;
   renderActivityPage();
-}, BOOT.static ? 120000 : 30000);
+}, 30000);
 
 /* ================================================================
    明暗主题: 跟随系统 / 手动深色 / 手动浅色(localStorage 记住)。
@@ -7937,7 +8682,7 @@ function syncThemeToggle() {
 }
 function applyThemeMeta() {
   const cs = getComputedStyle(document.documentElement);
-  const bg = cs.getPropertyValue("--bg").trim() || "#0a0a0a";
+  const bg = cs.getPropertyValue(isMobile() ? '--app-bg' : '--bg').trim() || "#0a0a0a";
   document.querySelector('meta[name="theme-color"]').setAttribute("content", bg);
 }
 function setTheme(mode) {
@@ -8068,8 +8813,10 @@ function renderConnbar() {
     const currentHost = String(location.hostname || "");
     const onlineHost = /^192\.168\./.test(currentHost) ? currentHost
       : (/^100\.(?:6[4-9]|[7-9]\d|1\d\d)\./.test(currentHost) ? currentHost : TS_HOST);
-    const onlineUrl = `http://${onlineHost}/`;
-    h = `<a class="h-badge-ro h-online-link" href="${escAttr(onlineUrl)}" title="${escAttr(t("st_online_hint"))}" aria-label="${escAttr(t("st_online"))}">${icon("lock", 12)} ${escHtml(t("st_readonly"))} <span class="h-ro-arrow">↗ ${escHtml(t("st_online"))}</span></a>`;
+    const badge = `${icon('lock', 12)} ${escHtml(t('st_readonly'))}`;
+    h = onlineHost
+      ? `<a class="h-badge-ro h-online-link" href="${escAttr(`http://${onlineHost}/`)}" title="${escAttr(t('st_online_hint'))}" aria-label="${escAttr(t('st_online'))}">${badge} <span class="h-ro-arrow">↗ ${escHtml(t('st_online'))}</span></a>`
+      : `<span class="h-badge-ro">${badge}</span>`;
   }
   grid.innerHTML = h;
   syncConnbarVisibility();
@@ -8363,6 +9110,7 @@ function setCat(c, save) {
     initAgentsPage();
   }
   if (save !== false) saveDashboardRoute(c);
+  schedulePublicGithub();
 }
 function saveDashboardRoute(cat) {
   const q = new URLSearchParams({ cat });
@@ -8389,8 +9137,8 @@ function catFromHash() {
   if (c === "manage" || c === "tools") c = "agent";
   const query=new URLSearchParams(location.hash.slice(1));
   if(c==="agent" && ["usage","magpie-usage"].includes(query.get("atab"))){curUsageTab=query.get("atab");c="usage";}
-  if(c==='usage') { const utab=query.get('utab') || query.get('atab'); curUsageTab=utab==='usage'?'usage':'magpie-usage'; }
-  if(c==='agent') curAgentTab = ['routing','providers','runtimes','groups'].includes(query.get('atab')) ? query.get('atab') : BOOT.static ? 'runtimes' : 'routing';
+  if(c==='usage') { const utab=query.get('utab') || query.get('atab'); curUsageTab=USAGE_TABS.includes(utab)?utab:'magpie-usage'; }
+  if(c==='agent') curAgentTab = ['routing','groups'].includes(query.get('atab')) ? query.get('atab') : 'routing';
   if (c === 'svc') {
     const view = legacySvcView || query.get('view');
     svcView.tab = ['manage','network','cron','logs'].includes(view) ? view : 'svc';
@@ -8445,7 +9193,24 @@ function loadExtensions() {
 }
 
 let extensionSkillAgent = 'all';
-let extensionLibraryData = null;
+let extensionUsageWindow = '7';
+const extensionCatalogQuery = {mcp: '', skills: ''};
+let extensionUsageData = null;
+
+// Public catalog + real skill usage, read-only. The snapshot carries only
+// display names, short descriptions and aggregate counts; nothing here can
+// open a skill body, an MCP command or a project path.
+async function loadExtensionUsage(days) {
+  if (BOOT.static) {
+    const catalog = BOOT.extensionCatalog;
+    return catalog?.ok ? (catalog.skillUsage || {}) : {};
+  }
+  try {
+    const data = await tlGet('/api/magpie/native/sessions/overview?days=' + encodeURIComponent(days));
+    return data && typeof data === 'object' ? { [days]: { calls: data?.skills?.calls, count: data?.skills?.count, top: data?.skills?.top } } : {};
+  } catch (_) { return {}; }
+}
+
 async function loadExtensionLibrary(tab) {
   const view = $('extensions-view-' + tab);
   if (!view) return;
@@ -8453,7 +9218,8 @@ async function loadExtensionLibrary(tab) {
     const catalog = BOOT.extensionCatalog;
     const rows = catalog?.ok && Array.isArray(catalog[tab]) ? catalog[tab] : null;
     if (!rows) { view.innerHTML = `<p class="gempty">${escHtml(t('extensions_library_unavailable'))}</p>`; return; }
-    renderExtensionCatalog(view, tab, {rows, agents: catalog.agents || [], static: true});
+    extensionUsageData = catalog.skillUsage || {};
+    renderExtensionCatalog(view, tab, {rows, agents: catalog.agents || [], static: true, sampledAt: catalog.sampledAt, hidden: catalog.hidden?.[tab]});
     return;
   }
   view.innerHTML = `<p class="page-hint" role="status">${escHtml(t('a_loading'))}</p>`;
@@ -8466,18 +9232,54 @@ async function loadExtensionLibrary(tab) {
     }).finally(() => { extensionLibraryRequest = null; });
     const data = await extensionLibraryRequest;
     if (!data?.ok || !Array.isArray(data[tab])) throw new Error('Invalid library catalog');
-    extensionLibraryData = data;
-    renderExtensionCatalog(view, tab, {rows: data[tab], agents: data.agents || [], static: false});
+    if (tab === 'skills' && !extensionUsageData?.[extensionUsageWindow]) {
+      const usage = await loadExtensionUsage(extensionUsageWindow);
+      extensionUsageData = { ...(extensionUsageData || {}), ...usage };
+    }
+    renderExtensionCatalog(view, tab, {rows: data[tab], agents: data.agents || [], static: false, sampledAt: Math.floor(Date.now() / 1000)});
   } catch (_) {
     view.innerHTML = `<p class="gempty">${escHtml(t('extensions_library_unavailable'))}</p>`;
   }
 }
 
+function extensionUsageCard(tab, mode) {
+  if (tab !== 'skills') return '';
+  const usage = extensionUsageData || {};
+  const window = usage[extensionUsageWindow];
+  const names = new Set(mode.rows.map(row => row.name));
+  const calls = Number.isSafeInteger(window?.calls) && window.calls >= 0 ? window.calls : null;
+  const rows = (Array.isArray(window?.top) ? window.top : []).filter(row => names.has(row?.name) &&
+    Number.isSafeInteger(row.calls) && row.calls > 0 && row.calls <= calls &&
+    Number.isSafeInteger(row.sessions) && row.sessions >= 0 && row.sessions <= row.calls);
+  const head = `<div class="ext-usage-head"><div><h3 class="title-with-icon">${icon('spark', 15)} ${escHtml(t('extensions_usage_title'))}</h3>
+    <p class="page-hint">${escHtml(t('extensions_usage_hint'))}</p></div>
+    <div class="page-subnav ext-usage-window" role="group" aria-label="${escAttr(t('extensions_usage_window'))}">
+      ${['7', '30'].map(day => `<button type="button" class="page-subnav-btn${extensionUsageWindow === day ? ' active' : ''}" data-ext-window="${day}" aria-pressed="${extensionUsageWindow === day}">${escHtml(t(day === '7' ? 'mp_period_7d' : 'mp_period_30d'))}</button>`).join('')}
+    </div></div>`;
+  const total = calls === null ? '' : `<p class="page-hint">${escHtml(t('extensions_usage_total', {n: calls.toLocaleString(LOCALE_TAG)}))}</p>`;
+  if (!rows.length) return `<section class="ext-usage" data-ext-usage>${head}${total}<p class="page-hint">${escHtml(t(calls === null ? 'extensions_usage_unavailable' : 'extensions_usage_no_rank'))}</p></section>`;
+  const peak = Math.max(1, ...rows.map(row => Number(row.calls) || 0));
+  const list = rows.map(row => {
+    const share = Math.max(2, Math.round(100 * (Number(row.calls) || 0) / peak));
+    return `<li><span class="ext-usage-name" title="${escAttr(row.name)}">${escHtml(row.name)}</span>
+      <span class="ext-usage-track" aria-hidden="true"><i style="width:${share}%"></i></span>
+      <span class="ext-usage-num">${escHtml(t('extensions_usage_calls', {n: Number(row.calls).toLocaleString(LOCALE_TAG)}))}</span>
+      <span class="ext-usage-sess">${escHtml(t('extensions_usage_sessions', {n: Number(row.sessions).toLocaleString(LOCALE_TAG)}))}</span></li>`;
+  }).join('');
+  return `<section class="ext-usage" data-ext-usage>${head}<ol class="ext-usage-list">${list}</ol>${total}</section>`;
+}
+
 function renderExtensionCatalog(view, tab, mode) {
   const agentNames = new Map((mode.agents || []).map(agent => [agent.id, agent.name]));
   const agentChip = (id, label, count, active) =>
-    `<span class="chip${active ? ' active' : ''}" role="button" tabindex="0" data-ext-agent="${escAttr(id)}">${escHtml(label)} <span>${count}</span></span>`;
-  const visible = () => mode.rows.filter(row => tab !== 'skills' || extensionSkillAgent === 'all' || (row.agents || []).includes(extensionSkillAgent));
+    `<button type="button" class="chip${active ? ' active' : ''}" aria-pressed="${active}" data-ext-agent="${escAttr(id)}">${escHtml(label)} <span>${count}</span></button>`;
+  if (tab === 'skills' && !mode.rows.some(row => (row.agents || []).includes(extensionSkillAgent))) extensionSkillAgent = 'all';
+  const visible = () => {
+    const query = extensionCatalogQuery[tab].trim().toLocaleLowerCase(LOCALE_TAG);
+    return mode.rows.filter(row =>
+      (tab !== 'skills' || extensionSkillAgent === 'all' || (row.agents || []).includes(extensionSkillAgent)) &&
+      (!query || [row.name, row.description || ''].join(' ').toLocaleLowerCase(LOCALE_TAG).includes(query)));
+  };
   const chips = () => {
     if (tab !== 'skills' || !mode.agents.length) return '';
     const counts = new Map();
@@ -8485,28 +9287,66 @@ function renderExtensionCatalog(view, tab, mode) {
     const order = [...mode.agents].filter(agent => counts.has(agent.id)).sort((a, b) => (counts.get(b.id) - counts.get(a.id)) || a.name.localeCompare(b.name));
     return `<div class="filters ext-library-cats" role="group" aria-label="${escAttr(t('extensions_skill_category'))}">${agentChip('all', t('extensions_library_all'), mode.rows.length, extensionSkillAgent === 'all')}${order.map(agent => agentChip(agent.id, agent.name, counts.get(agent.id), extensionSkillAgent === agent.id)).join('')}</div>`;
   };
-  const body = () => {
-    const rows = visible();
-    const meta = !mode.static && tab === 'skills';
-    const list = rows.map(row => `<li class="ext-library-entry${mode.static ? ' ext-library-masked' : ''}"><div class="ext-library-title">
-      <strong>${escHtml(row.name)}</strong>${mode.static ? '' : `<span>${escHtml(t(row.managed ? 'extensions_library_managed' : 'extensions_library_found'))}</span>`}</div>
-      ${mode.static ? `<span class="ext-masked-line" aria-hidden="true"></span><span class="ext-masked-line short" aria-hidden="true"></span>` : ''}
-      ${!mode.static && row.description ? `<p>${escHtml(row.description)}</p>` : ''}
-      ${meta && (row.agents || []).length ? `<small>${(row.agents || []).slice(0, 6).map(agent => escHtml(agentNames.get(agent) || agent)).join(' · ')}${row.agents.length > 6 ? ` +${row.agents.length - 6}` : ''}</small>` : ''}
-      ${!mode.static && tab === 'mcp' ? `<small>${[row.transport?.toUpperCase(), t('extensions_library_agents', {n: row.agentCount}), row.missing && t('extensions_library_missing')].filter(Boolean).map(escHtml).join(' · ')}</small>` : ''}
-      ${!mode.static && tab === 'skills' && !(row.agents || []).length ? `<small>${escHtml(t('extensions_library_agents', {n: 0}))}</small>` : ''}
-    </li>`).join('') || `<li class="gempty">${escHtml(t('extensions_library_empty'))}</li>`;
-    return list;
+  const rowHtml = row => {
+    const agents = (row.agents || []).slice(0, 6).map(agent => agentNames.get(agent) || agent);
+    const extra = (row.agents || []).length - agents.length;
+    const meta = [
+      tab === 'mcp' && Number.isSafeInteger(row.agentCount) ? t('extensions_library_agents', {n: row.agentCount}) : '',
+      tab === 'skills' && agents.length ? agents.join(' · ') + (extra > 0 ? ` +${extra}` : '') : '',
+      tab === 'skills' && !agents.length ? t('extensions_library_agents', {n: 0}) : '',
+      !mode.static ? t(row.managed ? 'extensions_library_managed' : 'extensions_library_found') : '',
+    ].filter(Boolean);
+    return `<li class="ext-library-entry"><div class="ext-library-title"><strong>${escHtml(row.name)}</strong>${tab === 'mcp' && row.transport ? `<span class="ext-transport">${escHtml((row.transport || '').toUpperCase())}</span>` : ''}</div>
+      ${row.description ? `<p>${escHtml(row.description)}</p>` : ''}
+      ${meta.length ? `<small>${escHtml(meta.join(' · '))}</small>` : ''}</li>`;
   };
+  const stamp = Number.isSafeInteger(mode.sampledAt) && mode.sampledAt > 0
+    ? new Date(mode.sampledAt * 1000).toLocaleString(LOCALE_TAG) : '';
+  view.innerHTML = `${tab === 'skills' ? '<div data-ext-ranking></div>' : ''}
+    <div class="ext-catalog-tools">
+      <label class="ext-catalog-search"><input type="search" value="${escAttr(extensionCatalogQuery[tab])}" placeholder="${escAttr(t('extensions_library_search'))}" aria-label="${escAttr(t('extensions_library_search'))}" data-ext-search></label>
+      <p class="page-hint" role="status" data-ext-count></p>
+    </div>
+    ${mode.static && Number.isSafeInteger(mode.hidden) && mode.hidden > 0 ? `<p class="page-hint">${escHtml(t('extensions_catalog_hidden', {n:mode.hidden}))}</p>` : ''}
+    ${tab === 'mcp' ? `<p class="page-hint ext-catalog-note">${escHtml(t('extensions_mcp_note'))}</p>` : ''}
+    ${chips()}<ul class="ext-library-list"></ul>`;
+  const list = view.querySelector('.ext-library-list'), status = view.querySelector('[data-ext-count]');
   const draw = () => {
-    const count = visible().length;
-    view.innerHTML = `<p class="page-hint" role="status">${escHtml(t('extensions_library_count', {n: count}))}${mode.static ? ' · ' + escHtml(t('extensions_library_masked')) : ''}</p>${chips()}<ul class="ext-library-list">${body()}</ul>`;
-    view.querySelectorAll('[data-ext-agent]').forEach(chip => {
-      const pick = () => { extensionSkillAgent = chip.dataset.extAgent || 'all'; draw(); };
-      chip.addEventListener('click', pick);
-      chip.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
-    });
+    const rows = visible();
+    status.textContent = t('extensions_library_count', {n:rows.length}) + (stamp
+      ? ' · ' + t(mode.static ? 'extensions_catalog_static' : 'extensions_catalog_live', {time:stamp}) : '');
+    list.innerHTML = rows.map(rowHtml).join('') || `<li class="gempty">${escHtml(t('extensions_library_empty'))}</li>`;
   };
+  view.querySelector('[data-ext-search]').addEventListener('input', event => {
+    extensionCatalogQuery[tab] = event.target.value;
+    draw();
+  });
+  const filters = [...view.querySelectorAll('[data-ext-agent]')];
+  for (const chip of filters) chip.addEventListener('click', () => {
+    extensionSkillAgent = chip.dataset.extAgent;
+    for (const button of filters) {
+      button.classList.toggle('active', button === chip);
+      button.setAttribute('aria-pressed', String(button === chip));
+    }
+    draw();
+  });
+  const rank = view.querySelector('[data-ext-ranking]');
+  if (rank) {
+    const drawRank = () => { rank.innerHTML = extensionUsageCard(tab, mode); };
+    drawRank();
+    rank.addEventListener('click', async event => {
+      const next = event.target.closest('[data-ext-window]')?.dataset.extWindow;
+      if (!['7', '30'].includes(next)) return;
+      extensionUsageWindow = next;
+      if (!BOOT.static && !extensionUsageData?.[next]) {
+        const usage = await loadExtensionUsage(next);
+        extensionUsageData = {...extensionUsageData, ...usage};
+      }
+      const focused = rank.contains(document.activeElement);
+      drawRank();
+      if (focused) rank.querySelector(`[data-ext-window="${next}"]`)?.focus({preventScroll:true});
+    });
+  }
   draw();
 }
 
@@ -8654,8 +9494,28 @@ if (BOOT.static) {
 
 // --- 启动 ---
 mountActivityTasks();
-regroupPages();          // Mobile: home / activity / agent / services
+if (BOOT.static) {
+  window.addEventListener('focus', () => {
+    if (!document.hidden) load(false);
+    schedulePublicGithub();
+  });
+  document.addEventListener('visibilitychange', () => schedulePublicGithub());
+}
+const publicMobileRefresh = $('mobile-public-refresh');
+if (BOOT.static && publicMobileRefresh) {
+  const refresh = publicMobileRefresh;
+  refresh.hidden = false;
+  refresh.addEventListener('click', async () => {
+    if (refresh.disabled) return;
+    refresh.disabled = true;
+    refresh.setAttribute('aria-busy', 'true');
+    try { await triggerSharedRefresh(); }
+    finally { refresh.disabled = false; refresh.removeAttribute('aria-busy'); }
+  });
+}
+regroupPages();
 restoreDashboardRoute(true);
+applyThemeMeta();
 if (isMobile()) applyAutoSec();
 const homeLink = document.querySelector('.h-home-link');
 if (homeLink) {
@@ -8664,8 +9524,13 @@ if (homeLink) {
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     if (curVmDetailId) closeVmDetail(false);
-    if (isMobile()) setPage(0); else setCat('home');
-    scrollTo(0, 0);
+    if (isMobile()) {
+      setPage(0);
+      document.querySelector('main').scrollTop = 0;
+    } else {
+      setCat('home');
+      scrollTo(0, 0);
+    }
   });
 }
 initLogAgentPicker();   // 延后到这里: escHtml 等 const 已初始化(避免 TDZ 崩整页)
@@ -8675,9 +9540,9 @@ initLoginButton();
 setupMagpieLinks();
 renderMonthCalendar();
 bindGithubYearPills();
-load(true);
+load(!BOOT.static);
 loadVms();
-renderConnbar();   // 顶栏只读在线版入口
+renderConnbar();   // 顶栏只读状态
 // AI 清理: 首页面板按钮 + 弹层关闭(独立于工具页惰性初始化, 首页直达)
 $("hp-aiclean-run")?.addEventListener("click", aiCleanHome);
 $("aiclean-modal-close")?.addEventListener("click", aiCloseModal);
@@ -8869,7 +9734,7 @@ async function thRenderTasks(silent = false) {
   CI.busy = true;
   if (TH.timer) { clearInterval(TH.timer); TH.timer = null; }
   try {
-    const data = BOOT.static ? (await loadStaticGithubSnapshot()).chezmoiIssues : await thGet('/api/chezmoi/issues');
+    const data = BOOT.static ? (await loadStaticGithubSnapshot()).chezmoiIssues || BOOT.chezmoiIssues : await thGet('/api/chezmoi/issues');
     if (data?.ok) CI.data = data;
     else CI.data = CI.data ? {...CI.data, stale:true} : data;
   } catch(e) { CI.data = CI.data ? {...CI.data, stale:true} : {ok:false}; }
@@ -9054,6 +9919,8 @@ function syncActivityTabs() {
   if($('activity-tasks'))$('activity-tasks').hidden=tab!=='tasks';
   if($('act-filters'))$('act-filters').hidden=tab!=='feed';
   if($('activity-body'))$('activity-body').hidden=tab!=='feed';
+  const freshness = $('act-github-fresh');
+  if (freshness) freshness.parentElement.hidden = tab !== 'feed';
 }
 function openActivityTasks() {
   prState().tab='tasks';
@@ -9069,6 +9936,7 @@ function bindActivityTabs() {
     prState().tab=b.dataset.acttab;
     saveDashboardRoute('activity');
     renderActivityPage();
+    schedulePublicGithub();
   });
 }
 function openPrNudge() {
@@ -9172,25 +10040,29 @@ function openPrNudge() {
 async function loadPullRequests() {
   const state = prState(), panel = $('pr-panel');
   if (!panel || state.busy) return;
+  if (BOOT.static) return renderPublicPullRequests();
   state.busy = true;
   if (!state.data) panel.innerHTML = `<div class="gempty">${escHtml(t('a_loading'))}</div>`;
   try {
-    state.data = BOOT.static ? (await loadStaticGithubSnapshot()).pullrequests : await tlGet('/api/pullrequests');
+    state.data = await tlGet('/api/pullrequests');
   } catch (e) { state.data = state.data ? {...state.data, stale:true} : {ok:false}; }
   finally { state.busy = false; }
-  const d = state.data || {ok:false};
+  mountPullRequests(panel, state);
+  updatePullRequests();
+}
+function mountPullRequests(panel, state) {
   panel.innerHTML = `<div class="pr-desk-head"><div><h3 class="title-with-icon">${icon('pull_request', 15)} ${escHtml(t('pr_title'))}</h3><p class="page-hint" id="pr-fresh"></p></div>
-    ${BOOT.static ? '' : `<div class="pr-desk-actions"><button class="btn" id="pr-refresh" type="button">${escHtml(t('refresh'))}</button><button class="btn pr-primary" id="pr-nudge" type="button">${escHtml(t('pr_nudge'))}</button></div>`}</div>
+    <div class="pr-desk-actions"><button class="btn" id="pr-refresh" type="button">${escHtml(t('refresh'))}</button>${BOOT.static ? '' : `<button class="btn pr-primary" id="pr-nudge" type="button">${escHtml(t('pr_nudge'))}</button>`}</div></div>
     ${BOOT.static ? '' : '<p id="pr-nudge-progress" class="page-hint" role="status" hidden></p>'}
     <div id="pr-summary" class="pr-summary"></div>
     <div class="page-tools pr-tools"><input id="pr-search" type="search" placeholder="${escAttr(t('pr_search'))}" aria-label="${escAttr(t('pr_search'))}">
-    <select id="pr-repo" aria-label="${escAttr(t('pr_repo'))}"><option value="">${escHtml(t('pr_repo'))}</option>${[...new Set((d.items || []).map(p=>p.repo))].sort().map(r=>`<option value="${escAttr(r)}">${escHtml(r)}</option>`).join('')}</select>
+    <select id="pr-repo" aria-label="${escAttr(t('pr_repo'))}"></select>
     </div><div class="pr-filters" id="pr-filters"></div><div id="pr-list"></div>`;
-  $('pr-search').value = state.query; $('pr-repo').value = state.repo;
+  $('pr-search').value = state.query;
   svcSelect($('pr-repo'));
   $('pr-search').addEventListener('input', e=>{state.query=e.target.value;renderPullRequests();});
   $('pr-repo').addEventListener('change', e=>{state.repo=e.target.value;renderPullRequests();});
-  $('pr-refresh')?.addEventListener('click', loadPullRequests);
+  $('pr-refresh')?.addEventListener('click', BOOT.static ? () => schedulePublicGithub(true) : loadPullRequests);
   $('pr-nudge')?.addEventListener('click', openPrNudge);
   for (const id of ['pr-summary', 'pr-filters']) $(id).addEventListener('click', e => {
     const button = e.target.closest('[data-prcat]');
@@ -9199,6 +10071,15 @@ async function loadPullRequests() {
     renderPullRequests();
     $(id).querySelector(`[data-prcat="${state.category}"]`)?.focus({preventScroll:true});
   });
+}
+function updatePullRequests() {
+  const { data, repo } = prState();
+  const select = $('pr-repo');
+  const repos = new Set((data?.items || []).map(p => p.repo));
+  if (repo) repos.add(repo);
+  select.replaceChildren(new Option(t('pr_repo'), ''), ...[...repos].sort().map(r => new Option(r, r)));
+  select.value = repo;
+  svcSelectSync(select);
   renderPullRequests();
 }
 function renderPullRequests() {
@@ -9209,7 +10090,7 @@ function renderPullRequests() {
   const filterButton = (c, style) => `<button type="button" class="${style}" data-prcat="${c}" aria-pressed="${state.category === c}"><span>${escHtml(t('pr_'+c))}</span><b>${items.filter(p=>matches(p,c)).length.toLocaleString(LANG)}</b></button>`;
   $('pr-summary').innerHTML = d.ok ? ['open','action','review','merged'].map(c=>filterButton(c,'pr-stat')).join('') : '';
   $('pr-filters').innerHTML = d.ok ? ['all','ready','draft','closed'].map(c=>filterButton(c,'pr-filter')).join('') : '';
-  $('pr-fresh').textContent= !d.ok ? '' : `${d.stale || d.error ? '⚠ '+t('pr_stale')+' · ' : ''}${d.updated_at ? new Date(d.updated_at*1000).toLocaleString() : ''}${d.truncated ? ' · '+t('pr_truncated') : ''}`;
+  if (!BOOT.static) $('pr-fresh').textContent= !d.ok ? '' : `${d.stale || d.error ? '⚠ '+t('pr_stale')+' · ' : ''}${d.updated_at ? new Date(d.updated_at*1000).toLocaleString() : ''}${d.truncated ? ' · '+t('pr_truncated') : ''}`;
   if(!d.ok){list.innerHTML=`<div class="gempty">${escHtml(t('pr_unavailable'))}</div>`;return;}
   const visible=items.filter(p=>matches(p,state.category));
   const groups=['action','review','ready','draft','merged','closed'];
@@ -9227,11 +10108,12 @@ function renderPullRequests() {
 }
 
 async function refreshGithubHeatmap(force = false) {
+  if (BOOT.static) return;
   refreshHomePr(force);
-  const host=$("hp-github-chart");if(!host || githubHeatmapBusy || (!force && Date.now()-githubHeatmapAt<(BOOT.static?120000:60000)))return;
+  const host=$("hp-github-chart");if(!host || githubHeatmapBusy || (!force && Date.now()-githubHeatmapAt<60000))return;
   githubHeatmapBusy=true;
   try {
-    const d=BOOT.static?(await loadStaticGithubSnapshot(force)).githubContributions:await tlGet('/api/github/contributions');
+    const d=await tlGet('/api/github/contributions');
     githubHeatmapAt=Date.now();
     if(!d?.ok){if(!host.children.length)host.innerHTML=`<div class="gempty">${escHtml(t('a_loading'))}</div>`;if (!githubHeatmapData?.ok) githubHeatmapData = null; renderHomeRepoRanks(); return;}
     githubHeatmapData=d;
@@ -9438,7 +10320,7 @@ function renderGithubHeatmap() {
   const count = Number(selected.totalContributions).toLocaleString(LANG);
   const summary = githubHeatmapYear === "all" ? t("hp_github_count", { n: count }) : t("hp_github_year_count", { n: count, year: githubHeatmapYear });
   host.innerHTML = `<div class="gh-summary">${escHtml(summary)}</div><div class="gh-scroll"><div class="gh-calendar" style="--gh-weeks:${selected.weeks.length}"><div class="gh-months">${months}</div><div class="gh-weeks">${weeks}</div></div></div>` +
-    `<div class="gh-foot"><span>${escHtml(new Date(data.updated_at * 1000).toLocaleString(LANG))}</span><span class="gh-legend">${escHtml(t("hp_less"))}${levels.map((_, i) => `<i class="gh-day gh-level-${i}"></i>`).join("")}${escHtml(t("hp_more"))}</span></div>`;
+    `<div class="gh-foot"><span>${BOOT.static ? '' : escHtml(new Date(data.updated_at * 1000).toLocaleString(LANG))}</span><span class="gh-legend">${escHtml(t("hp_less"))}${levels.map((_, i) => `<i class="gh-day gh-level-${i}"></i>`).join("")}${escHtml(t("hp_more"))}</span></div>`;
   const calendar = host.querySelector(".gh-calendar");
   if (calendar) {
     calendar.classList.add("gh-ready");

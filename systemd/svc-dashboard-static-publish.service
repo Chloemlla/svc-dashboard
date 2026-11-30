@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-MemoryMax=256M
+MemoryMax=512M
 CPUQuota=25%
 TimeoutStartSec=180
 WorkingDirectory=%h/development/svc-dashboard

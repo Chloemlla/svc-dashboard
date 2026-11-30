@@ -122,7 +122,7 @@ GitHub 活动、公开 PR 与贡献日历由 `github-snapshots.yml` 在 GitHub �
 - `scripts/check_secrets.py --staged --fix`：pre-commit 时把命中的密钥/内网 IP/Tailscale IP/邮箱/电话就地改成 `******` 并重新 `git add`，不再阻断提交。
 - `--commit-msg <file>`：commit message 同样就地打码。
 - `--push`：推送无法安全改写历史，命中即阻断（fail closed）。
-- 静态导出时 `export.py` 连 `app.js`/`app.css` 一起脱敏，源码里不许再硬编码内网 IP 或真实邮箱。
+- GitHub Pages 构建时由 `scripts/build_public_shell.py` 复制并脱敏 `app.js`/`app.css` 等静态资源，源码里不许再硬编码内网 IP 或真实邮箱。
 - 验证：`python3 scripts/verify_static_masking.py`（真实导出 + 逐文件扫描）与
   `--self-test`（注入用例）。
 
@@ -149,13 +149,12 @@ GitHub 活动、公开 PR 与贡献日历由 `github-snapshots.yml` 在 GitHub �
 
 ## 八、静态公网看板自动发布
 
-公网地址：`https://svc.${GITHUB_REPOSITORY_OWNER}.com`。静态版由页面模板、GitHub 公开快照和本机脱敏快照组成；浏览器只读取公开 JSON，不访问本机 dashboard API。
+公网地址：`https://svc.${GITHUB_REPOSITORY_OWNER}.com`。静态版读取 GitHub Actions 的公开活动快照和本机脱敏快照；浏览器不访问本机 dashboard API。
 
-- `gh-pages` 仅保存三语 HTML 壳与 `static/**`，由 `.github/workflows/pages.yml` 在相关模板代码变更时构建并提交，不设定时发布。
+- `gh-pages` 仅保存三语 HTML 壳与 `static/**`，由 `.github/workflows/pages.yml` 在相关模板代码变更时构建并提交，不设本机定时发布。
 - `github-data/github-snapshots.json` 由托管 GitHub Actions 每 15 分钟采集公开提交、PR、合并与贡献日历。
-- `github-data/machine.json` 与 `magpie.json` 由本机用户级 timer 每天 08:00、14:00、20:00 更新；发布脚本只提交这两个文件，不改写 `github-snapshots.json`，不触碰 `gh-pages`。
-- 本机导出不采集 GitHub，不扫描本地 git log；仓库统计只读已有缓存。系统、服务和曲线仍来自本机；Magpie 原生大视图在用户进入用量页时才下载。
-- 静态站壳不含机器数据。三个 JSON 独立失败，页面保留另一来源和上次成功数据；本机文件按 zh/en/ja 分语言脱敏。Magpie 原生快照不写入 HTML 或 `snapshot.js`。
+- 本机通过受限 oneshot timer 每天三次生成脱敏 `machine.json` / `magpie.json`，展示聚合后的系统资源、服务、Agent、模型用量、额度和路由状态；不运行常驻看门狗或后台发布进程。
+- 静态壳不含机器数据、额度、终端正文、家目录路径、内网地址或私有域名；公开数据失败时只保留已成功的 GitHub 公共区块。
 
 ### 发布逻辑
 
@@ -166,10 +165,9 @@ main 的模板源码 → GitHub Actions → gh-pages（只含 HTML/CSS/JS/资源
 ```
 
 - Pages workflow 只在页面模板资源变更或手动 dispatch 时运行；提交时用普通 Git 更新 `gh-pages`，不 force-push。
-- `github-snapshots.yml` 每小时第 7、22、37、52 分运行，推送前最多尝试三次 `git pull --rebase`，只暂存 `github-snapshots.json`。
-- 本机 timer 每天 08:00、14:00、20:00 运行，随机延迟最多 5 分钟；`Persistent=false`，停机时错过的发布不补跑。单次 service 限制为 256M、25% CPU、180 秒。
-- `flock` 防止本机采集或推送任务重入。机器 JSON 的内容 hash 位于 `~/.cache/svc-dashboard-static/last-machine.sha256`；最近成功的脱敏 JSON 与曲线缓存也位于 `~/.cache/svc-dashboard-static/`。
-- 发布脚本仅提交 `machine.json` 和成功生成的 `magpie.json`，提交信息固定为 `Update machine snapshot`。失败时不更新 hash；没有新 Magpie 快照时保留数据分支原文件。
+- `github-snapshots.yml` 每 15 分钟运行一次（GitHub 托管调度可能延迟），推送前最多尝试三次 `git pull --rebase`，只暂存 `github-snapshots.json`。
+- `repository_dispatch` 只作为可信 Actions 的重新采集信号；不直接发布外部 payload 中的仓库、作者、正文或提交信息。
+- `svc-dashboard-static-publish.service` 是受限 oneshot（MemoryMax=512M、CPUQuota=25%、TimeoutStartSec=180）；timer 每天 08:00、14:00、20:00 触发，不能改成常驻服务或高频看门狗。
 - 公开仓库的提交评论、文件变更路径和仓库轨迹按用户要求保留；Goal/Agent 对话、Tmux 标题/路径/终端输出仍脱敏。
 - 静态任务页（公开）：只发布 issue 标题 + 摘要，且按字段脱敏（`sanitize_text`：密钥/家目录/内网 IP）；
   不采集正文、分支、机器、条目编号与执行日志。页面不渲染任何操作按钮，右侧详情用马赛克占位条，
@@ -177,27 +175,19 @@ main 的模板源码 → GitHub Actions → gh-pages（只含 HTML/CSS/JS/资源
   `no-publish` 标签的 issue 直接跳过。列表与详情都不发起任何 API 请求（静态版无 `/api/th/*`）。
 - 静态服务页不提供详情弹窗；启动命令显示为 `[命令已隐藏]`，防止公开命令参数和工作目录。
 - 静态 Agent 页的模型“测试”不执行真实请求，显示为静态快照提示；真实模型测试只能在需要登录/令牌的私有 dashboard 上执行。
-- Agent 详情只在公开静态快照中走安全视图：二进制路径、进程 PID/命令、MCP 命令、个人技能/任务名称、提示词和平台账户标识会隐藏或泛化；版本、模型、资源占用、连接状态与调度状态保留。私有实时 `/api/agentdetail` 保留完整本机详情；`export.py` 生成静态 `BOOT.agentDetails` 时显式使用 `for_public=True`。
+- Agent 详情的公网版本只保留版本、模型、资源占用、连接和调度状态；进程命令、路径、技能、任务正文、账号标识和终端内容均字段级脱敏并在静态页打码。
 - 静态 Agent 总览保留 API 额度名称、水位百分比、重置时间与用量，隐藏额度账号标识；发布器独立刷新额度后再生成快照，避免因进程内缓存隔离导致静态页额度为空。
 - 活动页事件分两类处理：`kind=commit` 的 Git 提交事件属于公开仓库信号，保留提交说明、文件路径、作者和 Diff 入口；Goal/watchdog 的 `complete`、`cleanup`、`recover`、`nudge` 等事件只保留 Goal ID、事件类型和时间，正文统一显示 `[内容已脱敏]`。
 - 因此活动页出现“部分正常、部分 `[内容已脱敏]`”是预期行为，不是导出失败：前者是公开 Git 活动，后者是 Agent/Goal 内部日志。
 - 自动发布器产生的 `svc-dashboard` / `Update sanitized static snapshot ...` 维护提交只保留最新一条作为运行状态，其余历史在首页和活动页折叠；活动页可展开全部自动发布历史。匹配仅针对提交说明以 `Update sanitized static snapshot` 开头的自动构建提交，其他 `svc-dashboard` Git 提交照常显示。
-- 只读静态快照顶部的“在线版”入口用于切回实时 dashboard：从内网地址打开时回到当前内网主机，从 Tailscale 地址打开时回到当前 Tailscale 主机，从公网 GitHub Pages 打开时默认回到本机 Tailscale 地址（`BOOT.tl.hosts.tailscale`）。该入口只在静态只读版显示。
-- 静态负荷/CPU 图复用 `~/.cache/svc-dashboard-static/chart.json` 的真实点，并在每次机器快照追加至多一个新点，最多保留 48 点；采样无有效 CPU 值时最多等待一秒重试。页面回放已有点，不请求在线 API，也不生成合成读数。
+- 公网静态页显示只读状态，以及最近一次采样的系统负荷、CPU、内存、磁盘和额度。实时数据在 Tailscale 私有版查看。
 - 界面语言支持中文、英文、日文：在线版默认遵从浏览器 `Accept-Language`，也可用 `?lang=zh|en|ja` 指定；顶部语言菜单可以选择“自动”或固定语言，选择保存在浏览器 `localStorage` 的 `svc-lang`。静态版同时发布 `index.html`、`index-en.html`、`index-ja.html`，首次打开按浏览器语言自动跳到对应版本；菜单选择在三个静态文件之间切换，并保留当前页面锚点。切回“自动”会重新使用系统/浏览器语言。
-- 活动页只折叠历史 `Update sanitized static snapshot` 自动发布提交。新的 `Update machine snapshot` 提交位于 `github-data`，公开活动采集继续忽略 `github-data` 和 `gh-pages`。
+- 活动页只显示 GitHub Actions 采集到的公开 GitHub 活动；`github-data` 和 `gh-pages` 仍从公开活动中排除。历史本机快照提交不代表当前公开数据仍可用。
 - Pages 从提交到公网可见仍可能有构建或缓存延迟；静态版适合查看最近状态，不适合实时控制。
 
-### 首次安装与启用
+### GitHub Actions 与私有实时版
 
-```bash
-mkdir -p ~/.config/systemd/user
-cp systemd/svc-dashboard-static-publish.service ~/.config/systemd/user/
-cp systemd/svc-dashboard-static-publish.timer ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now svc-dashboard-static-publish.timer
-systemctl --user status svc-dashboard-static-publish.timer
-```
+GitHub Actions 负责公开 GitHub 活动和静态模板。系统资源、应用用量和额度由本机 oneshot 生成脱敏快照。
 
 用户服务要在没有登录 SSH 时继续运行，可启用 linger（需要管理员权限）：
 
@@ -205,24 +195,7 @@ systemctl --user status svc-dashboard-static-publish.timer
 loginctl enable-linger "$USER"
 ```
 
-### 手动运行、查看和停用
-
-```bash
-# 立即执行一次（不等待 timer）
-systemctl --user start svc-dashboard-static-publish.service
-
-# 查看最近日志
-journalctl --user -u svc-dashboard-static-publish.service -n 100 --no-pager
-
-# 查看下次执行时间
-systemctl --user list-timers svc-dashboard-static-publish.timer
-
-# 停用自动发布
-systemctl --user disable --now svc-dashboard-static-publish.timer
-```
-
-脚本要求当前用户已有 `origin` 的 Git 推送凭据；自动任务不会调用 sudo，也不会修改主服务
-`svc-dashboard.service`。如果推送失败，hash 不会写入，下一次 timer 会自动重试。发布机快照前不要运行旧版本脚本；不得用它重写 `gh-pages`。
+本机发布器只更新 `github-data` 的 `machine.json` 和 `magpie.json`。公开 GitHub 活动延迟时检查 GitHub Actions。
 
 ## TaskHub 集成（活动页 → 任务 / 日志）
 
@@ -338,3 +311,28 @@ Agent（4 个运行时子页）、网络页头。新增页面照此四段式接�
 
 - 当前首页顺序（以用户最新要求为准）：今日用量 → GitHub 贡献 → 系统状态/趋势图。今日用量只保留外层面板，五项统计不画内层边框或背景。
 - 运行时采集由 `_scan_lock` 合并并发请求；缓存时间从采集完成时起算，前端也复用正在进行的读取，避免慢采集刚完成就过期重扫。
+
+## 用量 → 脱敏（2026-11-30）
+
+`static/index.html` 的 `#masking-view` 是用量下的脱敏页签（`data-utab="masking"`）。
+只读、无二级页：没有可点开的请求、设置、规则或原值入口，列表行不可点击。
+
+数据链路（单向、只出汇总和受限请求元数据）：
+
+1. `svcdash/masking_snapshot.py` 读 Magpie 本地 `/api/masking/summary`，只保留
+   `masked/distinct/requests`、按日聚合、智能体/提供商/类别/方法计数与 `checked`。
+   名称折叠进闭集（未知一律 `other`），其它字段全部丢弃；`values`、`records`、
+   占位符、原值、账号与请求正文一律不读不存。
+2. `svcdash/export.py` 把结果放到 `magpie.json` 的 `snapshot.masking`，并在写盘前用
+   `valid_snapshot()` 复核一次；不写入未通过校验的数据。最近请求只复用本次已脱敏的网关快照，
+   最多 40 条已完成且触发脱敏的请求，只保留分钟级时间、固定 Agent／提供商／类别和总次数。
+   不调用 Magpie 的请求记录或详情接口，不发布模型别名、请求 ID、原值、值前缀或正文。
+3. `scripts/publish_static_snapshot.sh` 在推送前对 `magpie.json` 再做同一套闭集校验，
+   命中未知键、未知 id、非法日期或非整数计数即阻断整个发布。
+4. 前端只渲染枚举标签、数字与合法日期，不拼接快照里的任意字符串；本机与公网读同一份
+   公开 JSON，不请求 `/api/masking/*`。
+
+`magpie.json` 的体积控制优先丢弃 `snapshot.masking`，不改动既有的 ledger 裁剪逻辑。
+验证：`python3 -m unittest tests.test_masking_snapshot tests.test_masking_publish_gate`，
+静态壳复验见 `/var/tmp/svc-masking-shell-verify.mjs`（桌面/手机、无横向溢出、无二级入口、
+不请求 `/api/masking`）。

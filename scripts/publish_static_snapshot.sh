@@ -23,7 +23,8 @@ if ! flock -n 9; then
   exit 0
 fi
 
-WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/svc-machine-publish.XXXXXX")
+export TMPDIR="${TMPDIR:-$STATE_DIR}"
+WORK_DIR=$(mktemp -d "$TMPDIR/svc-machine-publish.XXXXXX")
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 OUT="$WORK_DIR/output"
 mkdir -- "$OUT"
@@ -38,30 +39,56 @@ PY
 files=(machine.json)
 [[ ! -f "$OUT/magpie.json" ]] || files+=(magpie.json)
 python3 - "$REPO_DIR" "$OUT" "${files[@]}" <<'PY'
-import json, re, sys
-from concurrent.futures import ProcessPoolExecutor
+import json, os, re, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from svcdash.privacy import scan_for_secrets
+from svcdash.privacy import EMAIL_RE, scan_for_secrets
 root = Path(sys.argv[2])
-paths = []
+user = os.environ.get('USER')
+identity = re.compile(r'\b' + re.escape(user) + r'\b', re.I) if user else None
+nas_path = re.compile(r'''(?i)/(?:data/)?NAS(?:/[^\s<>"']*)?''')
+private_host = re.compile(r'(?i)\b(?:[a-z0-9-]+\.){2,}ts\.net\b')
+private_ip = re.compile(r'(?<![\d.])(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.(?:\d{1,3}\.)\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.(?:\d{1,3}\.)\d{1,3})(?![\d.])')
+
+private_fields = {'hostname', 'path', 'cwd', 'workdir', 'url', 'baseurl', 'endpoint', 'endpointhint', 'proxy'}
+
+def redact(value):
+    if isinstance(value, dict):
+        return {redact(key): ('[内容已脱敏]' if key.lower() in private_fields and isinstance(item, str)
+                             and item and not item.startswith('[') else redact(item))
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    if isinstance(value, str):
+        value = EMAIL_RE.sub('[email hidden]', value)
+        value = nas_path.sub('[NAS path hidden]', value)
+        value = private_ip.sub('[IP hidden]', value)
+        value = private_host.sub('[host hidden]', value)
+        return identity.sub('[user hidden]', value) if identity else value
+    return value
+
 for name in sys.argv[3:]:
     path = root / name
-    text = path.read_text(encoding='utf-8')
-    text = re.sub(r'(?i)/(?:data/)?NAS(?:/[^\s<>"\']*)?', '[NAS path hidden]', text)
-    text = re.sub(r'[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}', '[email hidden]', text, flags=re.I)
-    text = re.sub(r'(?<![\d.])(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.(?:\d{1,3}\.)\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.(?:\d{1,3}\.)\d{1,3})(?![\d.])', '127.0.0.1', text)
-    try:
-        json.loads(text)
-    except (ValueError, TypeError):
-        raise SystemExit('[machine-publish] privacy replacement invalidated JSON')
+    with path.open(encoding='utf-8') as source:
+        text = json.dumps(redact(json.load(source)), ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    if scan_for_secrets(text):
+        raise SystemExit(f'[machine-publish] secret scan blocked {name}')
+    if name == 'machine.json':
+        # The public MCP/Skill catalog is closed-schema too: display names,
+        # short descriptions and counts only.
+        from svcdash.extension_snapshot import valid_snapshot as valid_extensions
+        catalog = json.loads(text).get('extensionCatalog')
+        if catalog is not None and not valid_extensions(catalog):
+            raise SystemExit('[machine-publish] extension catalog failed the closed-schema gate')
+    if name == 'magpie.json':
+        # Masking publishes aggregates only. Refuse the whole file unless every
+        # masking key, identifier and value passes the closed-schema gate.
+        from svcdash.masking_snapshot import valid_snapshot
+        document = json.loads(text)
+        published = (document.get('snapshot') or {}).get('masking')
+        if published is not None and not valid_snapshot(published):
+            raise SystemExit('[machine-publish] masking snapshot failed the closed-schema gate')
     path.write_text(text, encoding='utf-8')
-    paths.append(path)
-def scan(path):
-    return bool(scan_for_secrets(Path(path).read_text(encoding='utf-8')))
-with ProcessPoolExecutor(max_workers=min(2, len(paths))) as pool:
-    if any(pool.map(scan, paths)):
-        raise SystemExit('[machine-publish] secret scan blocked publication')
 PY
 # Hash the exact files staged below (no temporary paths in the digest).
 HASH=$(cd "$OUT" && sha256sum "${files[@]}" | sha256sum | awk '{print $1}')
