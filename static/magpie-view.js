@@ -5,8 +5,27 @@
 (() => {
   const sourceCache=new Map();
   const rawFetch=window.fetch.bind(window);
+  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const retryable=status=>status===408||status===425||status===429||status>=500;
+  // These assets are large and served while the dashboard also polls. One
+  // transient 429/503/reset used to blank the whole routing view, so retry a
+  // few times and let the browser reuse a cached copy on the retry.
   const text=url=>{
-    if(!sourceCache.has(url))sourceCache.set(url,rawFetch(url,{cache:'no-cache'}).then(r=>{if(!r.ok)throw new Error('Magpie asset unavailable: '+new URL(url).pathname);return r.text();}).catch(error=>{sourceCache.delete(url);throw error;}));
+    if(!sourceCache.has(url))sourceCache.set(url,(async()=>{
+      const path=new URL(url).pathname;
+      let failure;
+      for(let attempt=0;attempt<3;attempt++){
+        try{
+          const response=await rawFetch(url,{cache:attempt===0?'no-cache':'force-cache'});
+          if(response.ok)return await response.text();
+          failure=new Error('Magpie asset unavailable: '+path);
+          failure.status=response.status;
+          if(!retryable(response.status))break;
+        }catch(error){failure=error;}
+        if(attempt<2)await pause(250*(attempt+1));
+      }
+      throw failure;
+    })().catch(error=>{sourceCache.delete(url);throw error;}));
     return sourceCache.get(url);
   };
   const runtimeCSS=`
@@ -191,8 +210,8 @@
     const timers=new Set(),intervals=new Set(),rafs=new Set(),requests=new Set(),listeners=[];
     const eventWindow=new EventTarget();
     const own={};
-    const url=new URL('index.html',base);url.searchParams.set('view',options.view==='sessions' ? 'usage' : options.view);url.searchParams.set('locale',options.lang);url.searchParams.set('theme',options.theme);
-    if(options.view==='usage' || options.view==='sessions')url.searchParams.set('tab', options.view==='sessions' ? 'sessions' : 'usage');
+    const url=new URL('index.html',base);url.searchParams.set('view',options.view);url.searchParams.set('locale',options.lang);url.searchParams.set('theme',options.theme);
+    if(options.view==='usage')url.searchParams.set('tab','usage');
     if(options.groupEditor)url.searchParams.set('groupEditor','1');
     const locationProxy=new Proxy(url,{get(target,key){if(key==='reload')return ()=>host.magpieReload();const value=Reflect.get(target,key,target);return typeof value==='function'?value.bind(target):value;},set(target,key,value){return Reflect.set(target,key,value,target);}});
     const attrs=(element,property)=>{

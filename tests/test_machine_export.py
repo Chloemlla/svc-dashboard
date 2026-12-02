@@ -83,6 +83,35 @@ class MachineExportTest(unittest.TestCase):
         self.assertNotIn('maskingRecent', published)
         self.assertNotIn('masking', published)
 
+    def test_magpie_export_scrubs_credential_shaped_strings_before_the_gate(self):
+        from svcdash.privacy import scan_for_secrets
+        fake = 'sk-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6'
+        self.native.return_value['trace']['routes'] = [{
+            'id': 1, 'time': '2026-12-01T08:00:00+09:00', 'done': True,
+            'agent': 'pi', 'provider': 'codex', 'callerKeyName': fake, 'tokens': 10,
+        }]
+        with patch('svcdash.masking_snapshot.collect', return_value={'sampledAt': 1796050000, 'periods': {}}):
+            export.export_machine_snapshot(self.dest)
+        text = (self.dest / 'magpie.json').read_text()
+        self.assertNotIn(fake, text)
+        self.assertEqual(scan_for_secrets(text), [])
+        self.assertEqual(self.read('magpie.json')['snapshot']['trace']['routes'][0]['tokens'], 10)
+
+    def test_magpie_collector_keeps_a_floor_after_a_slow_earlier_stage(self):
+        self.assertEqual(export._magpie_wait_budget(0), export.MAGPIE_BUDGET_SECONDS)
+        self.assertEqual(export._magpie_wait_budget(97), export.MAGPIE_MIN_WAIT_SECONDS)
+        self.assertEqual(export._magpie_wait_budget(120), export.MAGPIE_MIN_WAIT_SECONDS)
+        self.assertLess(export._magpie_wait_budget(60), export._magpie_wait_budget(30))
+        self.assertGreater(export.MAGPIE_MIN_WAIT_SECONDS, 0)
+
+    def test_magpie_collector_starts_before_the_slow_system_scan(self):
+        order = []
+        real_system = export.sysinfo.sys_info
+        with patch.object(export, '_start_native_magpie_process', side_effect=lambda: (order.append('magpie'), object())[1]), \
+             patch.object(export.sysinfo, 'sys_info', side_effect=lambda: (order.append('sysinfo'), real_system())[1]):
+            export.export_machine_snapshot(self.dest)
+        self.assertLess(order.index('magpie'), order.index('sysinfo'))
+
     def read(self, name):
         return json.loads((self.dest / name).read_bytes())
 
@@ -171,13 +200,14 @@ class ChartExportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'SVC_DASHBOARD_STATIC_STATE': root}):
             path = Path(root) / 'chart.json'
             path.write_text(json.dumps([{'t': 1, 'cpu': 2}]))
-            readings = [{'cpu_usage': None}] + [{'cpu_usage': n} for n in range(48)]
+            readings = [{'cpu_usage': None}, {'cpu_usage': 9, 'loadavg': [0.2], 'mem': {'percent': 10, 'swap_percent': 1}}]
             with patch.object(export.sysinfo, 'sys_chart_info', side_effect=readings), \
-                 patch.object(export.time, 'time', side_effect=range(100, 148)), patch.object(export.time, 'sleep') as sleep:
+                 patch.object(export.time, 'time', return_value=100), patch.object(export.time, 'sleep') as sleep:
                 history = export._machine_chart_history()
-            self.assertEqual(sleep.call_count, 48)
-            self.assertEqual([row['t'] for row in history], list(range(100000, 148000, 1000)))
-            self.assertEqual([row['cpu'] for row in history], list(range(48)))
+            self.assertEqual(sleep.call_count, 1)
+            self.assertEqual(history[0], {'t': 1, 'cpu': 2})
+            self.assertEqual(history[-1]['cpu'], 9)
+            self.assertEqual(history[-1]['t'], 100000)
             self.assertEqual(json.loads(path.read_text()), history)
             with patch.object(export.sysinfo, 'sys_chart_info', return_value={'cpu_usage': None}), \
                  patch.object(export.time, 'sleep'):

@@ -68,12 +68,27 @@ def _wait_bounded_call(job, timeout):
 
 
 def _collect_runtime_snapshot():
-    from svcdash.runtimes import scan_runtimes, inspect_agent_detail, refresh_quota, quota_snapshot
-    refresh_quota()
-    deadline = time.monotonic() + 20
-    while quota_snapshot().get("running") and time.monotonic() < deadline:
-        time.sleep(0.25)
+    """Read the quota file already on disk. Do not spawn agent-quota during publish."""
+    from svcdash.runtimes import scan_runtimes, inspect_agent_detail, quota_snapshot
+    quota_snapshot()
     return scan_runtimes(), inspect_agent_detail
+
+
+# Machine snapshots run three times a day. A full Magpie walk peaks at the
+# 512M cgroup cap and has been timing out, so reuse a same-day cache.
+_MAGPIE_REUSE_SECONDS = 20 * 3600
+
+
+def _reusable_native_magpie():
+    from svcdash.magpie import _PUBLIC_CACHE_DIR, read_public_cache
+    path = os.path.join(_PUBLIC_CACHE_DIR, "magpie-native.json")
+    try:
+        if time.time() - os.path.getmtime(path) > _MAGPIE_REUSE_SECONDS:
+            return None
+    except OSError:
+        return None
+    data = read_public_cache("native")
+    return data if isinstance(data, dict) and data.get("usage") else None
 
 
 def _start_native_magpie_process():
@@ -86,6 +101,19 @@ def _start_native_magpie_process():
                                stderr=None if os.environ.get("SVC_SNAPSHOT_TIMING") == "1" else subprocess.DEVNULL,
                                close_fds=True)
     return process, path
+
+
+MAGPIE_BUDGET_SECONDS = 95
+MAGPIE_MIN_WAIT_SECONDS = 25
+
+
+def _magpie_wait_budget(elapsed):
+    """Leave the Magpie collector real time even after a slow earlier stage.
+
+    The unit allows 180 s; before this floor a 97 s system collection gave the
+    collector a zero wait, so the day's snapshot silently lost magpie.json.
+    """
+    return max(MAGPIE_MIN_WAIT_SECONDS, MAGPIE_BUDGET_SECONDS - elapsed)
 
 
 def _wait_native_magpie_process(job, timeout):
@@ -194,29 +222,26 @@ def _machine_chart_history(limit=48):
     except (OSError, ValueError):
         pass
 
-    samples = []
-    # The first CPU reading may need a second sample to compute a delta.
-    for attempt in range(limit + 1):
+    # Append one real sample. The previous publish already holds the series;
+    # sleeping through `limit` seconds pinned this oneshot for most of a minute.
+    sample = None
+    for attempt in range(2):
         try:
             sample = sysinfo.sys_chart_info()
         except Exception:
             sample = None
         if sample and sample.get("cpu_usage") is not None:
-            mem = sample.get("mem") or {}
-            samples.append({
-                "t": int(time.time() * 1000), "load": (sample.get("loadavg") or [None])[0],
-                "cpu": sample["cpu_usage"], "mem": mem.get("percent"),
-                "swap": mem.get("swap_percent"),
-            })
-            if len(samples) == limit:
-                break
-        if attempt < limit:
+            break
+        if attempt == 0:
             time.sleep(1)
-
-    # Keep the last usable recording if this run cannot fill one replay window.
-    if len(samples) > 24 or len(history) <= 24:
-        history = samples or history
-    history = history[-limit:]
+    if sample and sample.get("cpu_usage") is not None:
+        mem = sample.get("mem") or {}
+        history.append({
+            "t": int(time.time() * 1000), "load": (sample.get("loadavg") or [None])[0],
+            "cpu": sample["cpu_usage"], "mem": mem.get("percent"),
+            "swap": mem.get("swap_percent"),
+        })
+    history = [row for row in history if isinstance(row, dict)][-limit:]
 
     # Write back
     try:
@@ -263,6 +288,15 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     collection_started = _snapshot_started_at = time.monotonic()
     runtime_job = _start_bounded_call(_collect_runtime_snapshot)
     pve_job = _start_bounded_call(_collect_pve_snapshot, now)
+    # Start the Magpie collector before the slow system scan: it needs ~50 s of
+    # its own, and starting it after a 97 s scan gave it no time at all.
+    reused_magpie = _reusable_native_magpie() if os.environ.get("SVC_MACHINE_REUSE_MAGPIE") == "1" else None
+    try:
+        native_magpie_job = None if reused_magpie else _start_native_magpie_process()
+    except Exception:
+        native_magpie_job = None
+    masking_job = _start_bounded_call(__import__('svcdash.masking_snapshot', fromlist=['collect']).collect)
+    extension_job = _start_bounded_call(extension_snapshot.collect)
     try:
         sysdata = sysinfo.sys_info()
     except Exception:
@@ -273,12 +307,6 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
         raw_services = None
     if sysdata is None and raw_services is None:
         raise RuntimeError("system and services collection both failed; cannot export")
-    try:
-        native_magpie_job = _start_native_magpie_process()
-    except Exception:
-        native_magpie_job = None
-    masking_job = _start_bounded_call(__import__('svcdash.masking_snapshot', fromlist=['collect']).collect)
-    extension_job = _start_bounded_call(extension_snapshot.collect)
     _snapshot_progress("system and service collection")
     if sysdata is None:
         sysdata = {"cpu_usage": None}
@@ -337,13 +365,21 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     magpie_ok = False
     native_magpie = None
     try:
-        if native_magpie_job is None:
+        if reused_magpie is not None:
+            native_magpie = reused_magpie
+            magpie_ok = True
+            _snapshot_progress("Magpie native snapshot reused from cache")
+        elif native_magpie_job is None:
             raise RuntimeError("Magpie snapshot collector unavailable")
-        native_magpie = _wait_native_magpie_process(native_magpie_job, max(0, 95 - (time.monotonic() - collection_started)))
-        magpie_ok = isinstance(native_magpie, dict)
-        _snapshot_progress("Magpie native snapshot")
+        else:
+            budget = _magpie_wait_budget(time.monotonic() - collection_started)
+            native_magpie = _wait_native_magpie_process(native_magpie_job, budget)
+            magpie_ok = isinstance(native_magpie, dict)
+            _snapshot_progress("Magpie native snapshot")
     except Exception as exc:
-        _snapshot_progress(f"Magpie collection failed ({type(exc).__name__}); using cached fields")
+        elapsed = time.monotonic() - collection_started
+        _snapshot_progress(
+            f"Magpie collection failed ({type(exc).__name__}) after {elapsed:.0f}s; using cached fields")
         try:
             from svcdash.magpie import read_public_cache
             native_magpie = read_public_cache("native") or {"trace": {"routes": []}, "groups": {"groups": []}, "usage": {}, "homeQuotas": []}
@@ -542,6 +578,11 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
                     _snapshot_progress("masking report failed the closed-schema gate; not published")
             elif masking is not None:
                 _snapshot_progress("masking summary failed the closed-schema gate; not published")
+            # Defence in depth: the publisher's scan stays fail-closed, so strip
+            # any credential-shaped string from the source before serializing.
+            from svcdash.privacy import scrub_secrets
+            magpie_json = scrub_secrets(magpie_json)
+            native_magpie = magpie_json["snapshot"]
             magpie_text = json.dumps(magpie_json, ensure_ascii=False, separators=(",", ":"))
             if len(magpie_text.encode("utf-8")) >= _MAGPIE_JSON_LIMIT:
                 for ledger in native_magpie.get("ledgers", {}).values():
@@ -565,13 +606,12 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
                         if len(text.encode("utf-8")) < _MAGPIE_JSON_LIMIT:
                             break
                     return text
-                magpie_json["snapshot"] = native_magpie
                 magpie_text = trim_ledgers(magpie_json)
                 if len(magpie_text.encode("utf-8")) >= _MAGPIE_JSON_LIMIT and 'masking' in magpie_json["snapshot"]:
                     # The newest section gives way first, so existing ledgers keep
                     # the rows they had before aggregates were published.
                     magpie_json["snapshot"].pop('masking', None)
-                    magpie_json["snapshot"] = native_magpie
+                    native_magpie = magpie_json["snapshot"]
                     magpie_text = trim_ledgers(magpie_json)
                 if len(magpie_text.encode("utf-8")) >= _MAGPIE_JSON_LIMIT:
                     _snapshot_progress("Magpie JSON exceeds the publication size budget")
