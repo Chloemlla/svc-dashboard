@@ -2,6 +2,7 @@
 """Generate sanitized machine and Magpie JSON for the public dashboard."""
 import gzip
 import json
+import math
 import os
 import re
 import subprocess
@@ -74,9 +75,10 @@ def _collect_runtime_snapshot():
     return scan_runtimes(), inspect_agent_detail
 
 
-# Machine snapshots run three times a day. A full Magpie walk peaks at the
-# 512M cgroup cap and has been timing out, so reuse a same-day cache.
-_MAGPIE_REUSE_SECONDS = 20 * 3600
+# Machine snapshots run every 30 minutes. A fresh walk now takes about 40 s
+# and 145 MB; only reuse a cache younger than 20 minutes, so each publication
+# samples Magpie again instead of showing an hours-old day.
+_MAGPIE_REUSE_SECONDS = 20 * 60
 
 
 def _reusable_native_magpie():
@@ -87,8 +89,30 @@ def _reusable_native_magpie():
             return None
     except OSError:
         return None
+    from svcdash.magpie_native import snapshot_is_publishable
     data = read_public_cache("native")
-    return data if isinstance(data, dict) and data.get("usage") else None
+    return data if snapshot_is_publishable(data) else None
+
+
+def _native_magpie_cache_saved_at(snapshot):
+    """Return the cache file write time only when it stores this native snapshot."""
+    from svcdash.magpie import _PUBLIC_CACHE_DIR, read_public_cache
+    from svcdash.magpie_native import snapshot_is_publishable
+    cached = read_public_cache("native")
+    if not snapshot_is_publishable(cached) or not isinstance(snapshot, dict):
+        return None
+    candidate = dict(snapshot)
+    candidate.pop("maskingRecent", None)  # transient exporter handoff, never stored
+    candidate.pop("stale", None)  # exporter annotation, never stored
+    if candidate != cached:
+        return None
+    try:
+        saved_at = os.path.getmtime(os.path.join(_PUBLIC_CACHE_DIR, "magpie-native.json"))
+    except OSError:
+        return None
+    if not math.isfinite(saved_at) or saved_at <= 0:
+        return None
+    return int(saved_at)
 
 
 def _start_native_magpie_process():
@@ -110,7 +134,7 @@ MAGPIE_MIN_WAIT_SECONDS = 25
 def _magpie_wait_budget(elapsed):
     """Leave the Magpie collector real time even after a slow earlier stage.
 
-    The unit allows 180 s; before this floor a 97 s system collection gave the
+    The unit allows 300 s; before this floor a 97 s system collection gave the
     collector a zero wait, so the day's snapshot silently lost magpie.json.
     """
     return max(MAGPIE_MIN_WAIT_SECONDS, MAGPIE_BUDGET_SECONDS - elapsed)
@@ -150,6 +174,18 @@ def _local_git_identity_markers():
             if result.returncode == 0:
                 markers.append(result.stdout.strip())
     return tuple(dict.fromkeys(value for value in markers if len(value) >= 3))
+
+
+def _summary_has_data(summary):
+    """A usable summary carries real usage counts, not just ok:true."""
+    if not isinstance(summary, dict):
+        return False
+    usage = summary.get("usage") or {}
+    return any(
+        isinstance(row, dict) and (
+            (type(row.get("calls")) is int and row["calls"] > 0)
+            or bool(row.get("agents")) or bool(row.get("models")))
+        for row in usage.values())
 
 
 def _mask_local_identities(value, identities, lang):
@@ -391,7 +427,8 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
         from svcdash.magpie_native import public_home_quotas
         _snapshot_progress("home quota projection")
         home_quotas = (native_magpie or {}).get("homeQuotas")
-        if home_quotas is None:
+        if not home_quotas:
+            # An empty list means the reused cache carried no allowances.
             home_quotas = public_home_quotas()
     except Exception:
         _snapshot_progress("home quota fallback")
@@ -402,6 +439,10 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     except (OSError, ValueError):
         extensions_inv = {"ok": False}
     raw_magpie_summary = _magpie_summary_from_native(native_magpie) if magpie_ok else None
+    # Pages may only replace their panels with a summary that carries counts.
+    page_summary = raw_magpie_summary if _summary_has_data(raw_magpie_summary) else None
+    if raw_magpie_summary is not None and page_summary is None:
+        _snapshot_progress("Magpie summary has no usage counts; keeping previous page data")
     _snapshot_progress("machine data assembly")
     try:
         from svcdash.magpie_native import public_group_preview
@@ -411,12 +452,19 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     # Reuse the exporter’s previous sanitized fields when upstream refresh fails.
     previous_machine = _read_previous_json(dest_dir, "machine.json", previous_data_dir)
     previous_magpie = _read_previous_json(dest_dir, "magpie.json", previous_data_dir)
-    if not magpie_ok and previous_magpie:
-        native_magpie = previous_magpie.get("snapshot") or native_magpie
+    previous_snapshot = (previous_magpie or {}).get("snapshot")
+    if not magpie_ok and previous_snapshot and \
+            _summary_has_data(_magpie_summary_from_native(previous_snapshot)):
+        native_magpie = previous_snapshot or native_magpie
         if isinstance(native_magpie, dict):
             native_magpie["stale"] = True
             home_quotas = native_magpie.get("homeQuotas", home_quotas)
             group_preview = native_magpie.get("groupPreview", group_preview)
+    source_cache_saved_at = (
+        (previous_magpie or {}).get("source_cache_saved_at")
+        if not magpie_ok and native_magpie is previous_snapshot
+        else _native_magpie_cache_saved_at(native_magpie)
+    )
     machine_pages = {}
     repo_identity_markers = _local_git_identity_markers()
     for lang in LANG_KEYS:
@@ -442,24 +490,24 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
                 sanitize_magpie_usage_for_public, sanitize_magpie_routing_for_public,
                 sanitize_magpie_providers_for_public,
             )
-            if raw_magpie_summary is None:
+            if page_summary is None:
                 raise RuntimeError("Magpie summary unavailable")
-            raw_usage = raw_magpie_summary["usage"]
+            raw_usage = page_summary["usage"]
             clean_periods = {period: {lg: sanitize_magpie_usage_for_public(data, lg) for lg in LANG_KEYS}
                              for period, data in raw_usage.items()}
             clean_usage = clean_periods["today"]
-            clean_routing = {lg: sanitize_magpie_routing_for_public(raw_magpie_summary["routing"], lg) for lg in LANG_KEYS}
+            clean_routing = {lg: sanitize_magpie_routing_for_public(page_summary["routing"], lg) for lg in LANG_KEYS}
             for routing in clean_routing.values():
                 if isinstance(routing.get("routes"), list) and len(routing["routes"]) > 100:
                     routing["routes"] = sorted(routing["routes"], key=lambda row: row.get("seq", 0), reverse=True)[:100]
-            clean_providers = {lg: sanitize_magpie_providers_for_public(raw_magpie_summary["providers"], lg) for lg in LANG_KEYS}
+            clean_providers = {lg: sanitize_magpie_providers_for_public(page_summary["providers"], lg) for lg in LANG_KEYS}
         except Exception:
             clean_periods = clean_usage = clean_routing = clean_providers = {}
         if not magpie_ok:
             group_preview = old_page.get("magpieGroupPreview", group_preview)
             home_quotas = old_page.get("homeQuotas", home_quotas)
-        if raw_magpie_summary is None:
-            periods_page = old_page.get("magpieUsagePeriods", {})
+        if page_summary is None:
+            periods_page = old_page.get("magpieUsagePeriods") or {"today": {"ok": False}}
             periods_page = {key: (dict(value, stale=True) if isinstance(value, dict) else value)
                             for key, value in periods_page.items()}
             usage_page = dict(old_page.get("magpieUsage", {}), stale=True) if isinstance(old_page.get("magpieUsage"), dict) else {"ok": False}
@@ -507,12 +555,18 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     except Exception as exc:
         _snapshot_progress(f"chart collection failed ({type(exc).__name__}); using previous recording")
         chart_data = (previous_machine or {}).get("chartData", [])
+    previous_chart = (previous_machine or {}).get("chartData") or []
+    if len(chart_data or []) < 8 and len(previous_chart) > len(chart_data or []):
+        _snapshot_progress("short chart recording; keeping the previous window")
+        chart_data = previous_chart
     machine_json = {
         "ok": True,
         "generated_at": int(now),
         "pages": machine_pages,
         "chartData": chart_data,
     }
+    if page_summary is not None and source_cache_saved_at is not None:
+        machine_json["source_cache_saved_at"] = source_cache_saved_at
     try:
         catalog = _wait_bounded_call(extension_job, max(0, 85 - (time.monotonic() - collection_started)))
     except Exception:
@@ -555,8 +609,10 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
         pass
     if magpie_ok and native_magpie:
         magpie_json = {"ok": True, "generated_at": int(now), "snapshot": native_magpie}
+        if source_cache_saved_at is not None:
+            magpie_json["source_cache_saved_at"] = source_cache_saved_at
         try:
-            from svcdash.masking_snapshot import valid_snapshot
+            from svcdash.masking_snapshot import project_recent, valid_snapshot
             masking = None
             try:
                 masking = _wait_bounded_call(masking_job, max(3, 98 - (time.monotonic() - collection_started)))
@@ -565,6 +621,13 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
             # The native collector projects only allowlisted route metadata.
             # Keep the handoff field out of the published snapshot itself.
             recent = native_magpie.pop("maskingRecent", None)
+            if recent is None:
+                # A reused cache does not carry the handoff field; its trace
+                # routes still hold the numeric counts, so rebuild the list.
+                trace = native_magpie.get("trace")
+                routes = trace.get("routes") if isinstance(trace, dict) else None
+                if isinstance(routes, list):
+                    recent = project_recent(routes)
             native_magpie.pop("masking", None)
             magpie_json = deep_sanitize(magpie_json)
             native_magpie = magpie_json["snapshot"]

@@ -32,7 +32,8 @@ const clockAndSnapshots = `(() => {
   window.clearTimeout = id => id < 0 ? timers.delete(id) : realClear(id);
   const build = n => ({ok: true, updated_at: stamp + n, schema: 1,
     activity: {ok:true, updated_at:stamp - 600 + n, events:[{ts:stamp - 900, repo:'demo', kind:'commit',
-      src:'github', origin:'github', sha:'b'.repeat(40), url:'https://github.com/example-owner/demo/commit/'+'b'.repeat(40), subject:'Push '+n}]},
+      src:'github', origin:'github', sha:'b'.repeat(40), url:'https://github.com/example-owner/demo/commit/'+'b'.repeat(40), subject:'Push '+n,
+      image_files:[{path:'docs/shot #1.svg'},{path:'docs/removed.png',ref:'c'.repeat(40)}]}]},
     pullrequests:{ok:true, updated_at:stamp - 700 + n, items:[{private:false, repo:'example-owner/demo', number:1,
       title:'Browser PR '+n, category:'ready', state:'OPEN', createdAt:new Date((stamp-900)*1000).toISOString(),
       url:'https://github.com/example-owner/demo/pull/1'}]},
@@ -43,7 +44,7 @@ const clockAndSnapshots = `(() => {
     chezmoiIssues:{ok:true, updated_at:stamp, items:[{title:'Sanitized task', excerpt:'Public summary', state:'OPEN'}]}
   });
   const usage = {ok:true, calls:42, cost:1.5, input:8000, output:1000, errors:2, series:[]};
-  const machine = n => ({ok:true, generated_at:stamp + n, extensionCatalog:{ok:true, sampledAt:stamp,
+  const machine = n => ({ok:true, generated_at:stamp + n, source_cache_saved_at:stamp - 36000, extensionCatalog:{ok:true, sampledAt:stamp,
     agents:[{id:'pi',name:'Pi'}], hidden:{mcp:1,skills:2},
     mcp:[{name:'github',description:'Repository tools',transport:'http',agentCount:3},{name:'playwright',description:'Browser testing',transport:'stdio',agentCount:2}],
     skills:[{name:'dogfood',description:'Web application QA',agents:['pi']},{name:'magpie-quota',description:'Review allowance',agents:[]}],
@@ -67,12 +68,12 @@ const clockAndSnapshots = `(() => {
     agents:[{id:'pi',count:42000},{id:'DO NOT RENDER',count:123}],
     providers:[{id:'codex',count:42000}], categories:[{id:'secret',count:42000}],
     checked:[{id:'pi',looked:49,masked:47}]};
-  const magpie = {ok:true, generated_at:stamp, snapshot:{usage:{today:{...usage, cache_read:0, reasoning:0}}, state:{settings:{}},
+  const magpie = {ok:true, generated_at:stamp + 1, source_cache_saved_at:stamp-36000, snapshot:{usage:{today:{...usage, cache_read:0, reasoning:0}}, state:{settings:{}},
     masking:{sampledAt:stamp,periods:{'7':report,'30':{...report,masked:2752481}},recent:[
       {minute:Math.floor(stamp/60)*60,agent:'pi',provider:'opencode-go',count:4,kinds:['api_key','email'],model:'DO NOT RENDER'},
       {minute:Math.floor(stamp/60)*60,agent:'pi',provider:'PRIVATE ALIAS',count:5,kinds:['password']},
     ]}}};
-  const fx = window.fx = {build, machine, machinePayload:machine(1), payload:build(1), refs:0, reads:0, calls:[], errors:[], rateLimit:false,
+  const fx = window.fx = {build, machine, machinePayload:machine(1), magpiePayload:magpie, payload:build(1), refs:0, reads:0, calls:[], errors:[], rateLimit:false,
     advance(ms) {
       now += ms;
       for (const [id, timer] of [...timers]) if (now >= timer.until && timers.delete(id)) timer.fn();
@@ -99,13 +100,13 @@ const clockAndSnapshots = `(() => {
       if (url.pathname.includes('/github-data/')) return Response.json(fx.machinePayload);
       return new Response('', {status:404});
     }
-    if (url.hostname === 'raw.githubusercontent.com' && url.pathname.endsWith('/magpie.json')) return Response.json(magpie);
+    if (url.hostname === 'raw.githubusercontent.com' && url.pathname.endsWith('/magpie.json')) return Response.json(fx.magpiePayload);
     if (url.origin === location.origin && url.pathname.startsWith('/static/')) return realFetch(input, options);
     return new Response('', {status:404});
   };
 })()`;
 
-test('Pages snapshots and GitHub freshness on desktop and mobile', {timeout: 60000}, async () => {
+for (const liveOnly of [true, false]) test(liveOnly ? 'Public activity displays verified commit snapshots on desktop and mobile' : 'Pages snapshots and GitHub freshness on desktop and mobile', {timeout: 60000}, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'svc-freshness-'));
   let chrome, ws, server;
   try {
@@ -138,7 +139,7 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     assert.ok(page, JSON.stringify(pages));
     ws = new WebSocket(page.webSocketDebuggerUrl);
     await once(ws, 'open');
-    const pending = new Map(), dashboardRequests = []; let id = 0;
+    const pending = new Map(), dashboardRequests = [], imageRequests = []; let id = 0;
     ws.addEventListener('message', ({data}) => {
       const message = JSON.parse(data);
       if (message.id) {pending.get(message.id)?.(message); pending.delete(message.id);}
@@ -147,7 +148,7 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     const send = async (method, params) => {
       const requestId = ++id;
       const response = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(`Chrome did not respond to ${method}`)); }, 8000);
+        const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(`Chrome did not respond to ${method} ${params?.expression?.slice(0, 160) || ''}`)); }, 8000);
         pending.set(requestId, result => { clearTimeout(timer); resolve(result); });
         ws.send(JSON.stringify({id:requestId, method, params}));
       });
@@ -189,8 +190,64 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     await send('Page.enable');
     await send('Network.enable');
     await send('Network.setCacheDisabled', {cacheDisabled:true});
+    const imageRoot = 'https://raw.githubusercontent.com/example-owner/demo/';
+    const shotUrl = imageRoot + 'b'.repeat(40) + '/docs/shot%20%231.svg';
+    const removedUrl = imageRoot + 'c'.repeat(40) + '/docs/removed.png';
+    await send('Fetch.enable', {patterns:[{urlPattern:imageRoot+'*',resourceType:'Image'}]});
+    ws.addEventListener('message', ({data}) => {
+      const {method, params} = JSON.parse(data);
+      if (method !== 'Fetch.requestPaused') return;
+      imageRequests.push(params.request.url);
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="160"><rect width="240" height="160" fill="#465e9e"/><circle cx="120" cy="80" r="45" fill="#edbb72"/></svg>';
+      if (params.request.url !== shotUrl) {
+        void send('Fetch.failRequest', {requestId:params.requestId, errorReason:'Failed'});
+        return;
+      }
+      void send('Fetch.fulfillRequest', {requestId:params.requestId, responseCode:200,
+        responseHeaders:[{name:'Content-Type',value:'image/svg+xml'}],body:Buffer.from(svg).toString('base64')});
+    });
+    const checkImageDialog = async closeWithEscape => {
+      assert.equal(await evaluate(`document.querySelectorAll('.act-img-open').length`), 1);
+      await clickVisible('.act-img-open');
+      await until(() => evaluate(`!!document.querySelector('#act-img-dialog:modal .act-img-item img')?.naturalWidth`));
+      assert.equal(await evaluate(`(() => { const d=document.querySelector('#act-img-dialog'); const r=d.getBoundingClientRect();
+        return r.left >= 0 && r.right <= innerWidth && d.scrollWidth <= d.clientWidth; })()`), true);
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll('.act-img-item,#act-img-commit,#act-img-repo')].map(a=>a.href)`), [
+        shotUrl.replace(imageRoot, 'https://github.com/example-owner/demo/blob/'),
+        removedUrl.replace(imageRoot, 'https://github.com/example-owner/demo/blob/'),
+        'https://github.com/example-owner/demo/commit/'+'b'.repeat(40),
+        'https://github.com/example-owner/demo',
+      ]);
+      if (closeWithEscape) {
+        await until(() => evaluate(`!document.querySelectorAll('.act-img-unavailable')[1].hidden`));
+        await send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
+      } else await clickVisible('#act-img-close');
+      await until(() => evaluate(`!document.querySelector('#act-img-dialog').open && document.activeElement.matches('.act-img-open')`));
+    };
     await send('Page.addScriptToEvaluateOnNewDocument', {source: clockAndSnapshots});
     const base = `http://127.0.0.1:${server.address().port}/index-en.html?lang=en`;
+    const capture = async name => {
+      if (!process.env.SVC_UI_SCREENSHOTS) return;
+      await sleep(320); // Let page-track and tab transitions settle before capturing.
+      await mkdir(process.env.SVC_UI_SCREENSHOTS, {recursive: true});
+      const {data} = await send('Page.captureScreenshot', {format:'png', captureBeyondViewport:false});
+      await writeFile(join(process.env.SVC_UI_SCREENSHOTS, `${name}.png`), Buffer.from(data, 'base64'));
+    };
+
+    if (liveOnly) for (const width of [390, 1440]) {
+      await send('Emulation.setDeviceMetricsOverride', {width, height:844, mobile:width===390, deviceScaleFactor:1});
+      await send('Page.navigate', {url:base + '&live=' + width + '#cat=activity&tab=feed'});
+      await until(() => evaluate(`document.querySelector('#activity-body')?.innerText.includes('Push 1')`));
+      assert.equal(await evaluate(`fx.calls.some(([url]) => url.includes('/users/example-owner/repos') || url.endsWith('/activity'))`), false);
+      assert.equal(await evaluate(`document.querySelector('#activity-body').innerText.includes('Public GitHub push')`), false);
+      assert.equal(await evaluate(`document.documentElement.scrollWidth <= innerWidth`), true);
+      await evaluate(`fx.payload=fx.build(2); fx.advance(121000)`);
+      await until(() => evaluate(`document.querySelector('#activity-body').innerText.includes('Push 2')`));
+      assert.deepEqual(await evaluate('fx.errors'), []);
+      await capture(`live-push-${width}`);
+    }
+    assert.deepEqual(dashboardRequests, []);
+    if (liveOnly) return;
     await send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, mobile:false, deviceScaleFactor:1});
     assert.equal((await fetch(base)).status, 200);
     await send('Page.navigate', {url:base});
@@ -205,6 +262,7 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     assert.equal(await evaluate('fx.reads'), 1);
     await until(() => evaluate(`document.querySelector('#sysbar').innerText.includes('22.0%') && document.querySelector('#hp-usage-kpis').innerText.includes('42')`));
     assert.equal(await evaluate(`document.querySelector('#hp-quota-list').innerText.includes('Example quota')`), true);
+    await until(() => evaluate(`document.querySelector('#hp-usage-freshness')?.innerText.includes('Magpie cache write time:')`));
     assert.equal(await evaluate(`document.documentElement.classList.contains('is-readonly')`), true);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll('#catbar .cat')].map(b=>b.dataset.cat)`), ['home','activity','agent','usage','extensions']);
     const headerAligned = narrow => evaluate(`(() => {
@@ -234,6 +292,9 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     await checkPieDialogs();
     await evaluate(`location.hash = 'cat=activity&tab=feed'`);
     await until(() => evaluate(`document.querySelector('#activity-body').innerText.includes('Push 1')`));
+    assert.deepEqual(imageRequests, []);
+    await checkImageDialog(true);
+    assert.deepEqual(new Set(imageRequests), new Set([shotUrl, removedUrl]));
     await evaluate(`fx.payload = fx.build(2); fx.advance(121000);`);
     await until(() => evaluate(`document.querySelector('#activity-body').innerText.includes('Push 2')`));
     assert.equal(await evaluate('fx.reads'), 2);
@@ -267,12 +328,6 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     await send('Emulation.setDeviceMetricsOverride', {width:390, height:844, mobile:true, deviceScaleFactor:1});
     await send('Page.navigate', {url:base + '&mobile=1#cat=activity&tab=prs'});
     await until(() => evaluate(`document.querySelector('#pr-list')?.innerText.includes('Browser PR 1')`));
-    const capture = async name => {
-      if (!process.env.SVC_UI_SCREENSHOTS) return;
-      await mkdir(process.env.SVC_UI_SCREENSHOTS, {recursive: true});
-      const {data} = await send('Page.captureScreenshot', {format:'png', captureBeyondViewport:false});
-      await writeFile(join(process.env.SVC_UI_SCREENSHOTS, `${name}.png`), Buffer.from(data, 'base64'));
-    };
     const visibleTabs = () => evaluate(`[...document.querySelectorAll('#tabbar .tab')].filter(b=>b.offsetWidth).map(b=>b.dataset.p)`);
     const fits = () => evaluate(`document.documentElement.scrollWidth <= innerWidth && document.querySelector('main').scrollWidth <= innerWidth`);
     await send('Emulation.setEmulatedMedia', {features: [{name: 'prefers-reduced-motion', value: 'reduce'}, {name: 'prefers-color-scheme', value: 'light'}]});
@@ -288,6 +343,7 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     await evaluate(`document.querySelector('[data-acttab=feed]').click()`);
     await until(() => evaluate(`document.querySelector('#activity-body').innerText.includes('Push 2')`));
     await capture('mobile-activity');
+    await checkImageDialog(false);
     await evaluate(`document.querySelector('#tabbar [data-p="0"]').click()`);
     await until(() => evaluate(`document.querySelector('#hp-pr-body').innerText.includes('Browser PR 2')`));
     await sleep(320);
@@ -330,6 +386,32 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
         assert.equal(await fits(), true, route);
         assert.deepEqual(await evaluate('fx.errors'), [], route);
         assert.equal(await evaluate(`!!document.querySelector('#btn-refresh-quota, [data-provider-switch], #pr-nudge')`), false, route);
+        if (route === 'usage&utab=usage') {
+          const fresh = await evaluate(`document.querySelector('#mp-fresh-time').textContent`);
+          assert.match(fresh, /Snapshot generated/);
+          assert.match(fresh, /Magpie cache write time:/);
+          const dates = await evaluate(`(() => { const p=new Intl.DateTimeFormat('en-US',{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}),e=fx.magpiePayload; return {generated:p.format(e.generated_at*1000),cached:p.format(e.source_cache_saved_at*1000)}; })()`);
+          assert.ok(fresh.includes(dates.generated) && fresh.includes(dates.cached));
+          await evaluate(`(async()=>{
+            const generated_at=fx.machinePayload.generated_at+1;
+            fx.machinePayload={...fx.machinePayload,generated_at};
+            delete fx.machinePayload.source_cache_saved_at;
+            fx.magpiePayload={ok:true,generated_at,snapshot:fx.magpiePayload.snapshot};
+            await refreshMagpieUsage(true);
+          })()`);
+          const old = await evaluate(`document.querySelector('#mp-fresh-time').textContent`);
+          assert.match(old, /Snapshot generated/);
+          assert.match(old, /Magpie cache write time: unknown/);
+          assert.equal(await fits(), true);
+          await evaluate(`(async()=>{
+            const generated_at=fx.machinePayload.generated_at+1;
+            const source_cache_saved_at=generated_at-36000;
+            fx.machinePayload={...fx.machinePayload,generated_at,source_cache_saved_at};
+            fx.magpiePayload={...fx.magpiePayload,generated_at,source_cache_saved_at};
+            await refreshMagpieUsage(true);
+          })()`);
+          assert.doesNotMatch(await evaluate(`document.querySelector('#mp-fresh-time').textContent`), /unknown/);
+        }
         if (route === 'extensions') {
           await clickVisible('[data-ext-tab=mcp]');
           assert.equal(await evaluate(`document.querySelectorAll('#extensions-view-mcp .ext-library-entry').length`), 2);
@@ -352,6 +434,13 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
       await until(() => evaluate(`document.querySelector('#magpie-native-usage')?.shadowRoot?.querySelector('.svc-static-note')`));
       assert.equal(await evaluate(`fx.calls.some(([url, creds]) => url.endsWith('/magpie.json') && creds === 'omit')`), true);
       await until(() => evaluate(`document.querySelector('#magpie-native-usage').shadowRoot.querySelector('#stats')?.innerText.includes('42')`));
+      const nativeFresh = await evaluate(`document.querySelector('#magpie-native-freshness')?.textContent`);
+      assert.match(nativeFresh, /Snapshot generated/);
+      assert.match(nativeFresh, /Magpie cache write time:/);
+      await evaluate(`(async()=>{fx.magpiePayload={ok:true,generated_at:fx.magpiePayload.generated_at+1,snapshot:fx.magpiePayload.snapshot}; await loadStaticMagpieSnapshot(true); await ensureNativeMagpie('usage',true)})()`);
+      assert.match(await evaluate(`document.querySelector('#magpie-native-freshness').textContent`), /Magpie cache write time: unknown/);
+      await evaluate(`(async()=>{fx.magpiePayload={...fx.magpiePayload, generated_at:fx.magpiePayload.generated_at+1, source_cache_saved_at:fx.magpiePayload.generated_at-36000}; await loadStaticMagpieSnapshot(true); await ensureNativeMagpie('usage',true)})()`);
+      await until(() => evaluate(`document.querySelector('#magpie-native-freshness').textContent.includes('Magpie cache write time:')`));
       assert.equal(await fits(), true);
       assert.deepEqual(await evaluate('fx.errors'), []);
       await capture(`${width}-magpie`);
@@ -421,7 +510,13 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     assert.equal(await evaluate(`document.querySelector('#extensions-page').hidden`), false);
     assert.equal(await fits(), true);
     await evaluate(`document.querySelector('#tabbar [data-p="0"]').click()`);
-    assert.equal(await evaluate(`document.querySelector('#hp-server-summary').getBoundingClientRect().width > 0`), true);
+    await until(() => evaluate(`document.querySelector('#sysbar [data-k=cpu] .value')?.textContent === '22.0%' &&
+      document.querySelector('#hp-usage-kpis').innerText.includes('42') &&
+      document.querySelector('#hp-quota-list').innerText.includes('Example quota') && chartData().length === 48`));
+    await evaluate(`(async()=>{const current=publicSnapshotState.machine; fx.machinePayload=fx.machine(0);
+      await readMachineSnapshot(true); if (publicSnapshotState.machine !== current) throw Error('accepted older snapshot');})()`);
+    assert.equal(await evaluate(`fx.calls.some(([url]) => /\\/api\\/sys(?:\\/chart)?$/.test(url) ||
+      url.includes('/api/magpie/usage') || url.includes('/api/magpie/home-quotas'))`), false);
     assert.deepEqual(await evaluate('fx.errors'), []);
     await send('Emulation.setDeviceMetricsOverride', {width:1440, height:900, mobile:false, deviceScaleFactor:1});
     await until(() => evaluate(`!document.querySelector('#track')`));
