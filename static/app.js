@@ -105,6 +105,66 @@ async function readPublicGithubSnapshot() {
   }
   return null;
 }
+const magpieUpdateUI = {data:null, timer:null, busy:false, started:false, version:''};
+function renderMagpieUpdateOffer(data) {
+  if (!data || typeof data !== 'object') return;
+  magpieUpdateUI.data = data;
+  const button = $('magpie-update-button');
+  if (button) button.hidden = !data.available;
+  if (magpieUpdateUI.started && data.current && data.current !== magpieUpdateUI.version) magpieUpdateUI.finished = true;
+  const dialog = $('magpie-update-dialog');
+  if (!dialog?.open) return;
+  $('magpie-update-versions').textContent = [data.current, data.latest].filter(Boolean).join(' → ');
+  const running = ['checking','downloading','installing'].includes(data.state) || data.waiting;
+  const completed = magpieUpdateUI.finished === true;
+  $('magpie-update-status').textContent = t(BOOT.static ? 'mp_update_private' : completed ? 'mp_update_done' : data.state === 'error' || data.state === 'unavailable' ? 'mp_update_failed' : !magpieUpdateUI.started && !running ? 'mp_update_ready' : 'mp_update_wait');
+  const progress = $('magpie-update-progress');
+  progress.hidden = BOOT.static || completed || (!running && !magpieUpdateUI.started);
+  if (data.progress?.total > 0) { progress.max = data.progress.total; progress.value = data.progress.done; }
+  else progress.removeAttribute('value');
+  const start = $('magpie-update-start');
+  start.hidden = BOOT.static || completed || !data.available;
+  start.disabled = magpieUpdateUI.busy || running || !authState.authenticated;
+  start.title = !BOOT.static && !authState.authenticated ? t('auth_required') : '';
+  $('magpie-update-devices').textContent = t('mp_update_models');
+}
+async function pollMagpieUpdate() {
+  clearTimeout(magpieUpdateUI.timer);
+  if (BOOT.static) return renderMagpieUpdateOffer(BOOT.magpieUpdate);
+  try {
+    const response = await fetch('/api/magpie/update', withSessionOptions({cache:'no-store',signal:AbortSignal.timeout(6000)}));
+    if (response.ok) renderMagpieUpdateOffer(await response.json());
+  } catch (_) { /* A restart temporarily drops the connection; do not retry a write. */ }
+  if ($('magpie-update-dialog')?.open) magpieUpdateUI.timer = setTimeout(pollMagpieUpdate, 3000);
+}
+function initMagpieUpdate() {
+  const dialog = $('magpie-update-dialog'), button = $('magpie-update-button');
+  if (!dialog || !button) return;
+  button.addEventListener('click', () => {
+    dialog.showModal(); renderMagpieUpdateOffer(magpieUpdateUI.data); pollMagpieUpdate();
+    if (!BOOT.static && !authState.authenticated) requestAuth('session').catch(() => {});
+  });
+  $('magpie-update-close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('close', () => clearTimeout(magpieUpdateUI.timer));
+  $('magpie-update-start').addEventListener('click', async () => {
+    if (BOOT.static || magpieUpdateUI.busy) return;
+    if (!authState.authenticated) { await showLoginRequired(); return; }
+    magpieUpdateUI.busy = true;
+    magpieUpdateUI.version = magpieUpdateUI.data?.current || '';
+    magpieUpdateUI.finished = false;
+    renderMagpieUpdateOffer(magpieUpdateUI.data);
+    try {
+      const response = await apiPost('/api/magpie/update', {});
+      const data = await response.json();
+      if (!response.ok) { $('magpie-update-status').textContent = t(response.status === 401 ? 'auth_required' : 'mp_update_failed'); return; }
+      magpieUpdateUI.started = true;
+      renderMagpieUpdateOffer(data);
+    } catch (_) { $('magpie-update-status').textContent = t('mp_update_failed'); }
+    finally { magpieUpdateUI.busy = false; pollMagpieUpdate(); }
+  });
+  pollMagpieUpdate();
+}
+
 function sharedSnapshotUrl(kind) {
   const configured = BOOT[kind + 'SnapshotUrl'];
   if (configured) return configured;
@@ -127,9 +187,11 @@ async function loadStaticMachineSnapshot(force = false) {
   const page = machineSnapshotPage(value);
   if (!page) return null;
   Object.assign(BOOT, page);
+  if (BOOT.static) renderMagpieUpdateOffer(page.magpieUpdate);
   BOOT.chartData = Array.isArray(value.chartData) ? value.chartData : [];
   BOOT.extensionCatalog = value.extensionCatalog && typeof value.extensionCatalog === 'object' ? value.extensionCatalog : null;
   BOOT.generatedAt = Number(value.generated_at) || 0;
+  if (BOOT.static) renderMagpieUpdateOffer(page.magpieUpdate);
   lastUpdatedTs = BOOT.generatedAt * 1000;
   const updated = $('updated');
   if (updated && BOOT.generatedAt) updated.textContent = new Date(BOOT.generatedAt * 1000).toLocaleString({zh:'zh-CN',en:'en-US',ja:'ja-JP'}[lang]);
@@ -514,7 +576,7 @@ function applyFilter() {
   else if (["manage", "watchdog"].includes(filter)) svcView.tab = "manage";
   syncSvcView();
   const entries = serviceEntries();
-  const query = svcView.query.toLowerCase().trim();
+  const query = '';
   const shown = (FILTERS[filter] ? entries.filter(FILTERS[filter]) : []).filter(e =>
     !query || [e.name, e.port, e.unit, e.ip, (e.bindings || []).join(" "), svcIdentity(e).main].join(" ").toLowerCase().includes(query));
   shown.sort((a,b) => svcView.sort === "memory" ? (b.res?.mem_mb || 0) - (a.res?.mem_mb || 0) || a.port-b.port : a.port-b.port);
@@ -631,12 +693,9 @@ function renderSys(s) {
     const meter = Number.isFinite(p);
     return `<div class="stat${meter ? " has-meter" : ""}" data-k="${k}"><div class="label"><span class="lb-ico">${icon(SYS_ICONS[k], 13)}</span>${escHtml(label)}</div><div class="value${zone(p)}">${escHtml(value)}</div>${meter ? `<span class="hp-meter${zone(p)}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, p))}%"></i></span>` : ""}${detail ? `<small class="hp-meter-detail">${escHtml(detail)}</small>` : ""}</div>`;
   }).join("");
-  const sampled = $("hp-resource-sampled");
-  if (sampled) {
-    const time = monitorTime(s.sampled_at);
-    sampled.hidden = !time;
-    sampled.innerHTML = time ? `${escHtml(t("monitor_sample"))} ${time}` : "";
-  }
+  const sampled = $('hp-resource-sampled');
+  const at = Number(s.sampled_at);
+  sampledInfo(sampled, t('monitor_sample'), t('monitor_sample'), Number.isFinite(at) && at > 0 ? new Date(at * 1000) : null);
   const upEl = $("hp-server-uptime-val");
   if (upEl && s.uptime) upEl.textContent = fmtUp(s.uptime);
 }
@@ -808,9 +867,6 @@ function renderToolchips() {
     const vnc = [];
     if (ports.has(6080)) vnc.push(`<a class='chip tchip' href='${remote}/xfce/vnc.html?autoconnect=1&resize=scale' target='_blank' rel='noopener'>XFCE VNC ${icon("ext", 11)}</a>`);
     if (ports.has(6082)) vnc.push(`<a class='chip tchip' href='${remote}:8449/vnc.html?autoconnect=1&resize=scale' target='_blank' rel='noopener'>Hyprland VNC ${icon("ext", 11)}</a>`);
-    if (ports.has(3426)) {
-      vnc.unshift(`<a class='chip tchip magpie-chip' style='color:#c084fc;border-color:rgba(168,85,247,0.35);background:rgba(168,85,247,0.08);' href='${escAttr(getMagpieUrl())}' target='_blank' rel='noopener'>Magpie ${icon("ext", 11)}</a>`);
-    }
     chips = vnc.join("") + chips;
   }
   el.innerHTML = chips;
@@ -1563,6 +1619,7 @@ async function load(alsoSys) {
       if (BOOT.static) {
         const previousChart = BOOT.chartData;
         await loadStaticMachineSnapshot(!!alsoSys);
+        if (publicGithubView() === 'feed') renderPublicFeed();
         if (BOOT.apiData && BOOT.apiData.ok !== false) applyApiData(BOOT.apiData);
         if (BOOT.sysData) renderSys(BOOT.sysData);
         if (BOOT.vmsData) renderVms(BOOT.vmsData);
@@ -1573,11 +1630,9 @@ async function load(alsoSys) {
         refreshHomeUsage(true);
         if (BOOT.generatedAt) {
           lastUpdatedTs = BOOT.generatedAt * 1000;
-          const sampled = $('hp-resource-sampled');
-          if (sampled) {
-            sampled.hidden = false;
-            sampled.textContent = `${t('monitor_snapshot')} ${new Date(lastUpdatedTs).toLocaleString(LOCALE_TAG)}${Date.now() - lastUpdatedTs > 86400000 || BOOT.apiData?.stale || BOOT.sysData?.stale ? ' · ' + t('pr_stale') : ''}`;
-          }
+          sampledInfo($('hp-resource-sampled'), t('monitor_snapshot'),
+            `${t('monitor_snapshot')}${Date.now() - lastUpdatedTs > 86400000 || BOOT.apiData?.stale || BOOT.sysData?.stale ? ' · ' + t('pr_stale') : ''}`,
+            new Date(lastUpdatedTs));
         }
         if (curCat === 'agent') await refreshAgentsPage();
         if (curCat === 'usage') await refreshUsagePage(!!alsoSys);
@@ -1724,13 +1779,35 @@ function publicGithubControl(anchor, id, key, allowRefresh = false) {
   $(id + '-refresh')?.setAttribute('aria-disabled', String(!!publicGithub.pending));
   updatePublicGithubStatus(status, key);
 }
+function isGoalCompletion(event) {
+  return event.src === 'done' || event.kind === 'complete';
+}
+function publicMachineActivity() {
+  const source = BOOT.goalsData;
+  if (publicGithub.machineActivitySource !== source) {
+    publicGithub.machineActivitySource = source;
+    publicGithub.machineActivity = (Array.isArray(source?.events) ? source.events : []).flatMap(event => {
+      if (!Number.isFinite(event?.ts) || event.ts <= 0 || event.kind === 'commit') return [];
+      if (isGoalCompletion(event)) return [];
+      if (event.src === 'watchdog') {
+        const kind = Object.hasOwn(EV_META, event.kind) ? event.kind : 'other';
+        return [{ts: event.ts, kind, src: 'watchdog', text: t('act_watchdog')}];
+      }
+      return [];
+    });
+  }
+  return publicGithub.machineActivity || [];
+}
 function renderPublicFeed(force = false) {
-  const activity = publicGithubKeys.activity;
+  const activity = publicGithubKeys.activity, machineActivity = publicMachineActivity();
+  $('act-filters')?.querySelector('[data-af="local"]')?.setAttribute('hidden', '');
   publicGithubControl($('act-filters'), 'act-github-fresh', 'activity', true);
   if ($('act-github-fresh')) $('act-github-fresh').parentElement.hidden = false;
-  if ((activity || publicGithub.checkedAt !== null) && (force || publicGithub.feed !== activity)) {
+  if ((activity || machineActivity.length || publicGithub.checkedAt !== null) &&
+      (force || publicGithub.feed !== activity || publicGithub.feedMachineActivity !== machineActivity)) {
     publicGithub.feed = activity;
-    renderActivityFeed(activity);
+    publicGithub.feedMachineActivity = machineActivity;
+    renderActivityFeed(activity || machineActivity.length ? {events: [...(activity?.events || []), ...machineActivity].sort((a, b) => b.ts - a.ts)} : null);
   }
 }
 function renderPublicPullRequests() {
@@ -1754,7 +1831,7 @@ function renderPublicGithubView(view) {
   publicGithubControl($('hp-activity-list'), 'hp-activity-fresh', 'activity');
   publicGithubControl($('hp-github-chart'), 'hp-github-fresh', 'githubContributions');
   if (!activity && publicGithub.checkedAt === null) return;
-  const previous = publicGithub.home;
+  const previous = publicGithub.home, machineActivity = publicMachineActivity();
   if (previous.pullrequests !== pullrequests) {
     homePrData = pullrequests;
     renderHomePr();
@@ -1763,8 +1840,8 @@ function renderPublicGithubView(view) {
     if (activity) renderSnapshotRepositories(activity.events);
     else renderRecentRepositories(null);
   }
-  if (previous.activity !== activity || previous.pullrequests !== pullrequests) {
-    renderHomeActivityLog(activity?.events || [], []);
+  if (previous.activity !== activity || previous.pullrequests !== pullrequests || previous.machineActivity !== machineActivity) {
+    renderHomeActivityLog([...(activity?.events || []), ...machineActivity], []);
   }
   if (previous.githubContributions !== githubContributions || previous.activity !== activity) {
     githubHeatmapData = githubContributions && { ...githubContributions, activityEvents: activity?.events,
@@ -1774,8 +1851,8 @@ function renderPublicGithubView(view) {
       renderMonthCalendar();
     }
   }
-  if (previous.pullrequests !== pullrequests || previous.githubContributions !== githubContributions) renderHomeRepoRanks();
-  publicGithub.home = { activity, pullrequests, githubContributions };
+  if (!previous.checked || previous.pullrequests !== pullrequests || previous.githubContributions !== githubContributions) renderHomeRepoRanks();
+  publicGithub.home = { activity, pullrequests, githubContributions, machineActivity, checked: publicGithub.checkedAt !== null };
 }
 
 let lastUpdatedTs = Date.now();
@@ -1928,6 +2005,11 @@ let homePrData, homePrRequest, homePrAt = 0;
 function homePrItems() {
   return (Array.isArray(homePrData?.items) ? homePrData.items : []).filter(p => p?.private === false);
 }
+function upstreamPrItems() {
+  const owner = String(homePrData?.login || PUBLIC_GITHUB_OWNER).toLowerCase();
+  return homePrItems().filter(p => typeof p.repo === 'string' &&
+    p.repo.split('/')[0].toLowerCase() !== owner);
+}
 function homePrLink(p) {
   return /^[\w.-]+\/[\w.-]+$/.test(p.repo || '') && Number.isSafeInteger(p.number) && p.number > 0
     ? `https://github.com/${p.repo}/pull/${p.number}` : '#cat=activity&tab=prs';
@@ -1969,7 +2051,7 @@ function renderHomeRepoRanks() {
   };
   const commits = render('hp-repo-rank-list', githubHeatmapData?.ok && Array.isArray(githubHeatmapData.projectCommits) ? githubHeatmapData.projectCommits.map(p => ({repo:p.repo,date:p.date,count:p.commits})) : githubHeatmapData === undefined ? undefined : null, 'hp_repo_rank_count', githubHeatmapData?.stale);
   if (commits) homeRepoShareData.commits = commits;
-  const prs = render('hp-upstream-rank-list', homePrData?.ok ? homePrItems().map(p => ({repo:p.repo,date:p.createdAt,count:1})) : homePrData === undefined ? undefined : null, 'hp_upstream_rank_count', homePrData?.stale, homePrData?.truncated);
+  const prs = render('hp-upstream-rank-list', homePrData?.ok ? upstreamPrItems().map(p => ({repo:p.repo,date:p.createdAt,count:1})) : homePrData === undefined ? undefined : null, 'hp_upstream_rank_count', homePrData?.stale, homePrData?.truncated);
   if (prs) homeRepoShareData.prs = prs;
   if ($('repo-share-dialog')?.open) renderRepoShareChart();
 }
@@ -2072,8 +2154,9 @@ function renderHomeActivityLog(events, goals) {
   gls.forEach(g => {
     const isRun = g.light === "active" || g.light === "retry";
     const isPaused = g.light === "paused" || g.light === "lost";
-    const statusTxt = isRun ? "Running" : isPaused ? "Paused" : "Done";
-    const statusCls = isRun ? "running" : isPaused ? "warn" : "ok";
+    if (!isRun && !isPaused) return;
+    const statusTxt = isRun ? "Running" : "Paused";
+    const statusCls = isRun ? "running" : "warn";
     items.push({
       ts: g.updated_at || g.created_at || (Date.now() / 1000),
       kind: "goal",
@@ -2087,6 +2170,7 @@ function renderHomeActivityLog(events, goals) {
   });
 
   cleanEvents.forEach(e => {
+    if (isGoalCompletion(e)) return;
     const isCommit = e.kind === "commit";
     const isSync = isCommit && e.origin === "both";
     const kind = isSync ? "sync" : isCommit ? "commit" : "goal";
@@ -2623,8 +2707,49 @@ const VM_CHARTS = {
 };
 let vmPeriod = "hour", vmExpanded = null, vmHistory = Object.create(null);
 
+function sampledInfoText(el, text) {
+  if (!el) return;
+  el.hidden = !text;
+  if (!text) { el.replaceChildren(); return; }
+  el.replaceChildren();
+  const details = document.createElement('details');
+  details.className = 'sample-info';
+  const summary = document.createElement('summary');
+  summary.textContent = 'ⓘ';
+  summary.title = text;
+  summary.setAttribute('aria-label', text);
+  const pop = document.createElement('span');
+  pop.className = 'sample-info-pop';
+  pop.textContent = text;
+  details.append(summary, pop);
+  el.append(details);
+}
+function sampledInfo(el, label, body, time) {
+  if (!el) return;
+  el.hidden = !time || !Number.isFinite(+time);
+  if (el.hidden) { el.replaceChildren(); return; }
+  el.replaceChildren();
+  const details = document.createElement('details');
+  details.className = 'sample-info';
+  const summary = document.createElement('summary');
+  summary.setAttribute('aria-label', label);
+  summary.title = label;
+  summary.textContent = 'ⓘ';
+  const pop = document.createElement('span');
+  pop.className = 'sample-info-pop';
+  pop.textContent = body;
+  if (time) {
+    const value = document.createElement('time');
+    value.dateTime = time.toISOString();
+    value.textContent = time.toLocaleString(LOCALE_TAG);
+    pop.append(' ', value);
+  }
+  details.append(summary, pop);
+  el.append(details);
+}
+
 function monitorTime(ts) {
-  return Number.isFinite(ts) && ts > 0
+  return Number.isFinite(ts) && ts > 0 && Number.isFinite(new Date(ts * 1000).getTime())
     ? `<time datetime="${new Date(ts * 1000).toISOString()}">${escHtml(new Date(ts * 1000).toLocaleString(LOCALE_TAG))}</time>` : "";
 }
 function vmMetric(key, value, axis = false) {
@@ -3457,53 +3582,62 @@ function activityCommitTarget(url) {
   return match && !/\/\.{1,2}$/.test(match[1]) ? {full: match[1], sha: match[2]} : null;
 }
 
+function activityImageUrls(target, file) {
+  const revision = /^[a-f0-9]{40}$/.test(file.ref || '') ? file.ref : target.sha;
+  const path = file.path.split('/').map(encodeURIComponent).join('/');
+  return { href:`https://github.com/${target.full}/blob/${revision}/${path}`,
+    raw:`https://raw.githubusercontent.com/${target.full}/${revision}/${path}` };
+}
 function openActImageDialog(button) {
-  const dialog = $("act-img-dialog"), grid = $("act-img-grid");
-  const repoLink = $("act-img-repo"), commitLink = $("act-img-commit");
+  const dialog = $('act-img-dialog'), strip = $('act-img-grid');
   const target = activityCommitTarget(button.dataset.imgCommit);
-  if (!dialog || dialog.open || !grid || !repoLink || !commitLink || !target) return;
-  const { full, sha } = target;
-  const images = JSON.parse(button.dataset.imgFiles || '[]');
-  grid.replaceChildren();
-  dialog.scrollTop = 0;
-  for (const { path, ref } of images) {
-    const revision = /^[a-f0-9]{40}$/.test(ref || '') ? ref : sha;
-    const encoded = path.split('/').map(encodeURIComponent).join('/');
-    const href = `https://github.com/${full}/blob/${revision}/${encoded}`;
-    const raw = `https://raw.githubusercontent.com/${full}/${revision}/${encoded}`;
-    const item = document.createElement("a");
-    item.className = "act-img-item";
-    item.href = href;
-    item.target = "_blank";
-    item.rel = "noopener noreferrer";
-    item.title = path;
-    const img = document.createElement("img");
-    img.loading = "lazy";
-    img.decoding = "async";
-    img.alt = ""; // The link has a visible filename below the preview.
-    img.referrerPolicy = "no-referrer";
-    const fallback = document.createElement("span");
-    fallback.className = "act-img-unavailable";
-    fallback.hidden = true;
-    fallback.textContent = t("act_img_unavailable");
-    img.addEventListener("error", () => { img.hidden = true; fallback.hidden = false; }, {once: true});
-    img.src = raw;
-    const caption = document.createElement("span");
-    caption.className = "act-img-caption";
-    caption.textContent = path;
-    item.append(img, fallback, caption);
-    grid.append(item);
-  }
-  repoLink.href = `https://github.com/${full}`;
-  commitLink.href = `https://github.com/${full}/commit/${sha}`;
+  if (!dialog || dialog.open || !strip || !target) return;
+  let files;
+  try { files = activityImageFiles({image_files:JSON.parse(button.dataset.imgFiles || '[]')}); }
+  catch (_) { return; }
+  if (files.length < 2) return;
+  const main = $('act-img-main'), caption = $('act-img-caption'), link = $('act-img-file');
+  strip.replaceChildren();
+  let selected = 0;
+  const choose = index => {
+    selected = (index + files.length) % files.length;
+    const file = files[selected], urls = activityImageUrls(target, file);
+    main.hidden = false;
+    main.alt = file.path;
+    main.src = urls.raw;
+    main.referrerPolicy = 'no-referrer';
+    caption.textContent = file.path;
+    link.href = urls.href;
+    $('act-img-position').textContent = `${selected + 1} / ${files.length}`;
+    for (const [i, item] of [...strip.children].entries()) {
+      item.setAttribute('aria-pressed', String(i === selected));
+      if (i === selected) item.scrollIntoView({block:'nearest',inline:'nearest'});
+    }
+  };
+  dialog.actChoose = choose;
+  main.onerror = () => { main.hidden = true; caption.textContent = `${files[selected].path} · ${t('act_img_unavailable')}`; };
+  files.forEach((file, index) => {
+    const item = document.createElement('button');
+    item.type = 'button'; item.className = 'act-img-item'; item.title = file.path;
+    item.setAttribute('aria-label', `${index + 1}: ${file.path}`);
+    const thumb = document.createElement('img');
+    thumb.alt = ''; thumb.loading = 'eager'; thumb.referrerPolicy = 'no-referrer';
+    thumb.src = activityImageUrls(target, file).raw;
+    item.append(thumb);
+    item.addEventListener('click', () => choose(index));
+    strip.append(item);
+  });
+  $('act-img-repo').href = `https://github.com/${target.full}`;
+  $('act-img-commit').href = `https://github.com/${target.full}/commit/${target.sha}`;
   dialog.showModal();
+  choose(0);
 }
 
 function bindActImageDialog(container) {
   if (!container || container.dataset.imgBound) return;
   container.dataset.imgBound = "1";
   container.addEventListener("click", event => {
-    const button = event.target.closest(".act-img-open");
+    const button = event.target.closest('button.act-img-open');
     if (!button) return;
     event.preventDefault();
     openActImageDialog(button);
@@ -3512,7 +3646,17 @@ function bindActImageDialog(container) {
   if (!dialog || dialog.dataset.bound) return;
   dialog.dataset.bound = "1";
   $("act-img-close")?.addEventListener("click", () => dialog.close());
-  dialog.addEventListener("close", () => $("act-img-grid")?.replaceChildren());
+  dialog.addEventListener('close', () => {
+    $('act-img-grid')?.replaceChildren();
+    $('act-img-main')?.removeAttribute('src');
+    dialog.actChoose = null;
+  });
+  dialog.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    const current = [...$('act-img-grid').children].findIndex(item => item.getAttribute('aria-pressed') === 'true');
+    dialog.actChoose?.(current + (event.key === 'ArrowRight' ? 1 : -1));
+  });
   dialog.addEventListener("click", event => {
     if (event.target !== dialog) return;
     const { left, right, top, bottom } = dialog.getBoundingClientRect();
@@ -3533,7 +3677,7 @@ function renderActivityFeed(d) {
     }, { once: true });
     return;
   }
-  const events = (d && d.events) || [];
+  const events = (d.events || []).filter(e => !isGoalCompletion(e));
   const eligibleEvents = showStaticPublishCommits ? events : withLatestStaticPublishCommit(events);
   const latestTs = eligibleEvents.reduce((latest, e) => Math.max(latest, Number(e.ts) || 0), 0);
   const start = latestTs ? new Date(latestTs * 1000) : null;
@@ -3545,7 +3689,6 @@ function renderActivityFeed(d) {
   const nImg = activityEvents.filter(e => e.kind === "commit" && activityImageFiles(e).length).length;
   const nGithub = activityEvents.filter(isGithubCommit).length;
   const nLocal = activityEvents.filter(e => e.kind === "commit" && e.origin === "local").length;
-  const nDone = activityEvents.filter(e => e.src === "done" || e.kind === "complete").length;
   const nWd = activityEvents.filter(e => e.src === "watchdog").length;
 
   const setCnt = (id, n) => { const el = $(id); if (el) el.textContent = n ? `(${n})` : ""; };
@@ -3554,7 +3697,6 @@ function renderActivityFeed(d) {
   setCnt("n-act-img", nImg);
   setCnt("n-act-github", nGithub);
   setCnt("n-act-local", nLocal);
-  setCnt("n-act-done", nDone);
   setCnt("n-act-watchdog", nWd);
   const autoToggle = $("act-auto-publish-toggle");
   if (autoToggle) {
@@ -3569,7 +3711,6 @@ function renderActivityFeed(d) {
     else if (curActivityFilter === "img") { if (e.kind !== "commit" || !activityImageFiles(e).length) return false; }
     else if (curActivityFilter === "github") { if (!isGithubCommit(e)) return false; }
     else if (curActivityFilter === "local") { if (e.kind !== "commit" || e.origin !== "local") return false; }
-    else if (curActivityFilter === "done") { if (e.src !== "done" && e.kind !== "complete") return false; }
     else if (curActivityFilter === "watchdog") { if (e.src !== "watchdog" && e.kind !== "watchdog") return false; }
     return true;
   });
@@ -3626,9 +3767,12 @@ function renderActivityFeed(d) {
       if (imgFiles.length) {
         const label = `${icon("img", 14)} <span>${imgFiles.length}</span>`;
         const title = escAttr(t("act_image_count", { n: imgFiles.length }));
-        imgBadge = activityCommitTarget(e.url)
-          ? `<button type="button" class="rc-tag rc-img act-img-open" aria-haspopup="dialog" aria-controls="act-img-dialog" aria-label="${escAttr(t('act_img_title'))}: ${title}" title="${title}" data-img-commit="${escAttr(e.url)}" data-img-files="${escAttr(JSON.stringify(imgFiles))}">${label}</button>`
-          : `<span class="rc-tag rc-img" title="${title}">${label}</span>`;
+        const target = activityCommitTarget(e.url);
+        imgBadge = target && imgFiles.length === 1
+          ? `<a class="rc-tag rc-img act-img-open" href="${escAttr(activityImageUrls(target, imgFiles[0]).href)}" target="_blank" rel="noopener noreferrer" aria-label="${title}" title="${title}">${label}</a>`
+          : target
+            ? `<button type="button" class="rc-tag rc-img act-img-open" aria-haspopup="dialog" aria-controls="act-img-dialog" aria-label="${escAttr(t('act_img_title'))}: ${title}" title="${title}" data-img-commit="${escAttr(e.url)}" data-img-files="${escAttr(JSON.stringify(imgFiles))}">${label}</button>`
+            : `<span class="rc-tag rc-img" title="${title}">${label}</span>`;
       }
 
       let filesHtml = "";
@@ -6458,9 +6602,13 @@ async function refreshMagpieUsage(force = false) {
   renderMagpieUsage(data || {ok: false});
   const sameBatch = !data?.stale && machine && machine.generated_at === staticMagpieEnvelope?.generated_at;
   const freshness = $('mp-fresh-time');
-  if (freshness) freshness.textContent = magpieSnapshotFreshnessText(sameBatch ? staticMagpieEnvelope : machine);
-  const quotas = (sameBatch ? snapshot?.quotas : null) || page?.homeQuotas;
-  renderMagpieQuotas(Array.isArray(quotas) ? quotas : [], $("mp-quota-grid"));
+  sampledInfoText(freshness, magpieSnapshotFreshnessText(sameBatch ? staticMagpieEnvelope : machine));
+  const nativeQuotas = machine && machine.generated_at === staticMagpieEnvelope?.generated_at ? snapshot?.quotas : null;
+  const quotas = Array.isArray(nativeQuotas) && nativeQuotas.length ? nativeQuotas :
+    (page?.homeQuotas || []).map(quota => ({ ...quota, windows: (quota.windows || [])
+      .filter(window => Number.isFinite(window.remaining))
+      .map(window => ({ ...window, used: 100 - window.remaining })) }));
+  renderMagpieQuotas(quotas, $("mp-quota-grid"));
 }
 
 async function loadMagpieRouting(force = false) {
@@ -6602,9 +6750,9 @@ function renderMagpieGraph(route, data) {
     const row=document.createElement('li');
     row.classList.toggle('on',!!(answered || trying));row.classList.toggle('rest',!!seat.rest);
     const remaining=typeof seat.used==='number'?Math.max(0,Math.min(100,100-seat.used)):null;
-    const label=trying?t('rt_answering'):answered?t('rt_answered'):seat.rest?t('rt_resting'):remaining!==null?t('rt_remain_pct',{n:Math.round(remaining)}):seat.kind==='key'?t('rt_one_key'):t('rt_ready');
+    const label=trying?mpRouteStatus(attempt):answered?t('rt_answered'):seat.rest?t('rt_resting'):remaining!==null?t('rt_remain_pct',{n:Math.round(remaining)}):seat.kind==='key'?t('rt_one_key'):t('rt_ready');
     row.innerHTML=`<i class="dot"></i><b><span class="ic">${renderProviderIcon(seat.icon || seat.provider || 'generic')}</span><span class="who pii">${escHtml(seat.who || seat.name || seat.provider || '—')}</span>${seat.plan?`<small>${escHtml(seat.plan)}</small>`:''}<code class="mdl">${escHtml(seat.model || '—')}</code>${seat.fallback?`<small class="fb">${escHtml(t('rt_fallback'))}</small>`:''}</b><em>${escHtml(label)}</em>${remaining!==null?`<div class="bar"><i style="width:${remaining}%"></i></div>`:''}`;
-    const path=wire(row,answered || trying);
+    const path=wire(row,answered || (!BOOT.static && trying));
     row.addEventListener('mouseenter',()=>path.classList.add('lit'));
     row.addEventListener('mouseleave',()=>path.classList.remove('lit'));
     stage.querySelector('.rt-accts').appendChild(row);
@@ -6636,13 +6784,14 @@ function renderMagpieRouting(data) {
   curMagpieRoutingData=data;
   const mask=$('rtMask');
   if(mask && !mask.dataset.bound){mask.dataset.bound='1';mask.onclick=()=>setGlobalAccountsMask(!routingMaskAccounts);}
-  const routes=(data.routes || []).slice().sort((a,b)=>(Number(b.seq)||0)-(Number(a.seq)||0)), totals=data.totals || {};
+  const routes=(data.routes || []).filter(r=>!BOOT.static || r?.done === true).slice().sort((a,b)=>(Number(b.seq)||0)-(Number(a.seq)||0)), totals=data.totals || {};
   const failed=r=>r.done && Number(r.status)>=400;
   const visible=routes.filter(r=>routingReqTab!=='errors' || failed(r));
   const picked=visible.find(r=>curRoutingPicked && r.seq===curRoutingPicked.seq && r.id===curRoutingPicked.id) || visible[0];
   const stats=[['rt_stat_requests',totals.requests],['rt_stat_rerouted',totals.rerouted],['rt_stat_errors',totals.errors]];
   const listScroll=box.querySelector('.mp-route-rows')?.scrollTop || 0;
-  box.innerHTML=`<div class="mp-observer-note"><span>${escHtml(t('mp_readonly'))}</span><span>${data.stale?'⚠ '+escHtml(t('pr_stale'))+' · ':''}${data.fetched_at?escHtml(new Date(data.fetched_at*1000).toLocaleTimeString(LOCALE_TAG)):''}</span></div>
+  const sampled = monitorTime(data.fetched_at);
+  box.innerHTML=`<div class="mp-observer-note"><span>${escHtml(t('mp_readonly'))}</span><span>${data.stale?'⚠ '+escHtml(t('pr_stale'))+' · ':''}${sampled ? `${escHtml(t('hp_route_snapshot_note'))} ${sampled}` : ''}</span></div>
     <div class="mp-route-stats">${stats.map(([key,value])=>`<div class="mp-stat"><strong>${mpValue(value,n=>Number(n).toLocaleString(LOCALE_TAG))}</strong><span>${escHtml(t(key))}</span></div>`).join('')}</div>
     ${!data.ok?`<div class="gempty">${escHtml(t('a_fail',{e:'Magpie'}))}</div>`:`<div class="mp-route-columns"><section class="mp-route-list"><div class="mp-section-title"><h3 class="title-with-icon">${icon('clock', 15)} ${escHtml(t('mp_recent_requests'))}</h3><div class="filters"><button type="button" class="chip ${routingReqTab==='all'?'active':''}" data-mp-filter="all">${escHtml(t('pr_all'))}</button><button type="button" class="chip ${routingReqTab==='errors'?'active':''}" data-mp-filter="errors">${escHtml(t('mp_errors'))}</button></div></div>
     <div class="mp-route-rows">${visible.length?visible.map((r,index)=>`<button type="button" class="mp-request-row ${r===picked?'active':''}" aria-pressed="${r===picked}" data-mp-route="${index}"><span class="mp-request-meta"><span>#${escHtml(r.seq ?? '—')} · ${escHtml(r.agent || '—')}</span><time>${escHtml(r.time?new Date(r.time).toLocaleTimeString(LOCALE_TAG):'—')}</time></span><b>${escHtml(r.served || r.model || '—')}</b><span class="mp-request-meta"><span>${escHtml(r.provider || '—')}</span><span class="${failed(r)?'t-red':''}">${escHtml(mpRouteStatus(r))}</span></span></button>`).join(''):`<div class="gempty">${escHtml(t('mp_empty'))}</div>`}</div></section>
@@ -6681,6 +6830,16 @@ function renderStaticRoutingGroups(host) {
   const modes = t('mp_group_modes').split('|');
   const modeIds = ['', 'order', 'drain', 'rotate', 'usage', 'pace', 'free', 'fast', 'cheap', 'expiring', 'weight', 'manual'];
   const number = n => Number(n).toLocaleString(LOCALE_TAG);
+  const iconNames = {codex:'codex-color.svg',openai:'openai.svg',deepseek:'deepseek-color.svg',
+    'coding-tu-zi':'openai.svg',kiro:'kiro-color.svg',grok:'grok.svg',
+    'workbuddy-ai':'workbuddy-color.svg',opencode:'opencode.svg',
+    antigravity:'antigravity-color.svg',qoder:'qoder.svg'};
+  const providerIcon = member => {
+    const provider = String(member.name || '').split('/')[0].toLowerCase();
+    const filename = iconNames[provider];
+    if (!filename) return `<span class="mp-group-avatar mp-group-avatar-generic" aria-hidden="true">${icon('branch', 14)}</span>`;
+    return `<span class="mp-group-avatar" aria-hidden="true"><img src="/static/icons/${filename}" alt="" loading="lazy"></span>`;
+  };
   host.innerHTML = `<div class="mp-group-preview">
     <p class="page-hint">${escHtml(t('mp_group_preview_hint'))}</p>
     ${groups.map(group => {
@@ -6693,11 +6852,17 @@ function renderStaticRoutingGroups(host) {
         const targets = [rule.pause && t('m_pause'), ...rule.targets, rule.useEffort && `${t('mp_group_effort')}: ${rule.useEffort}`].filter(Boolean);
         return `<li>${escHtml(conditions.join(' · ') || '—')} → <strong>${escHtml(targets.join(' → ') || '—')}</strong></li>`;
       }).join('');
+      const members = group.members || [];
+      const enabled = members.filter(member => !member.off);
+      const shown = members.slice(0, 3);
       return `<details class="mp-group-preview-card">
-        <summary><strong>${escHtml(group.name)}</strong><span>${escHtml(mode)} · ${escHtml(t('mp_group_members', {n: group.members.length}))}${state ? ' · ' + escHtml(state) : ''}</span></summary>
+        <summary><span class="mp-group-avatars">${shown.map(providerIcon).join('')}${members.length > 3 ? `<small>+${members.length - 3}</small>` : ''}</span>
+          <span class="mp-group-summary"><strong>${escHtml(group.name)}</strong><code>group/${escHtml(group.name)}</code>
+            <span class="mp-group-sub">${escHtml(enabled.slice(0, 2).map(member => member.name).join(' → ') || t('mp_snapshot_empty'))}${enabled.length > 2 ? ` · +${enabled.length - 2}` : ''}</span></span>
+          <span class="mp-group-status">${escHtml(mode)} · ${enabled.length}/${members.length}${state ? ' · ' + escHtml(state) : ''}</span></summary>
         <div class="mp-group-preview-body"><h3>${escHtml(t('mp_group_member_order'))}</h3>
-          ${group.members.length ? `<ol>${group.members.map(member => `<li><code>${escHtml(member.name)}</code><small>${[member.weight != null && t('mp_group_weight', {n: number(member.weight)}), member.off ? t('extensions_stopped') : member.selected && t('mp_group_selected')].filter(Boolean).map(escHtml).join(' · ')}</small></li>`).join('')}</ol>` : '<p>—</p>'}
-          ${rules ? `<h3>${escHtml(t('mp_group_rules'))}</h3><ol>${rules}</ol>` : ''}
+          ${members.length ? `<ol>${members.map(member => `<li>${providerIcon(member)}<code>${escHtml(member.name)}</code><small>${[member.weight != null && t('mp_group_weight', {n: number(member.weight)}), member.off ? t('extensions_stopped') : member.selected && t('mp_group_selected')].filter(Boolean).map(escHtml).join(' · ')}</small></li>`).join('')}</ol>` : '<p>—</p>'}
+          ${rules.length ? `<h3>${escHtml(t('mp_group_rules'))}</h3><ol>${rules}</ol>` : ''}
         </div></details>`;
     }).join('')}</div>`;
 }
@@ -6711,14 +6876,7 @@ async function ensureNativeMagpie(view,refresh=false) {
     return;
   }
   if (BOOT.static && routing) {
-    if (!host.firstElementChild) {
-      const requests = document.createElement('div'), config = document.createElement('div');
-      requests.id = 'rt';
-      config.id = 'rtMore';
-      host.append(requests, config);
-    }
-    renderMagpieRouting(BOOT.magpieRouting || {ok:false,routes:[],totals:{}});
-    return;
+    $('btn-atab-routing')?.querySelector('span')?.replaceChildren(t('hp_route_snapshot_title'));
   }
   const useSnapshot = BOOT.static || view === 'usage';
   const snapshot = useSnapshot ? await loadStaticMagpieSnapshot(refresh) : null;
@@ -6743,18 +6901,18 @@ async function ensureNativeMagpie(view,refresh=false) {
     nativeMagpieViews[view]=component;
     if (view === 'usage') {
       const freshness=document.createElement('p');freshness.className='magpie-snapshot-freshness';freshness.id='magpie-native-freshness';
-      freshness.setAttribute('role','note');freshness.textContent=magpieSnapshotFreshnessText();
+      freshness.setAttribute('role','note');sampledInfoText(freshness, magpieSnapshotFreshnessText());
       host.replaceChildren(freshness,component);
     } else host.replaceChildren(component);
     new IntersectionObserver(entries=>{for(const entry of entries)nativeMagpiePost(component,{type:'svc-magpie-active',active:entry.isIntersecting});}).observe(component);
   }
   if (view === 'usage') {
     const freshness=host.querySelector('#magpie-native-freshness');
-    if (freshness) freshness.textContent=magpieSnapshotFreshnessText();
+    sampledInfoText(freshness, magpieSnapshotFreshnessText());
   }
   if (!component.magpieReady || (useSnapshot && component.magpieSnapshot !== snapshot)) {
     component.magpieSnapshot = snapshot;
-    component.magpieReady=window.mountSvcMagpie(component,{view:routing?'routing':view,groupEditor:groups,lang:LANG,theme:nativeMagpieTheme(),snapshot}).then(()=>{nativeMagpiePost(component,{type:'svc-magpie-active',active:!!component.getClientRects().length});}).catch(error=>{component.magpieReady=null;component.textContent=t('a_fail',{e:error.message});console.error(error);});
+    component.magpieReady=window.mountSvcMagpie(component,{view:routing?'routing':view,groupEditor:groups,lang:LANG,theme:nativeMagpieTheme(),snapshot,showSnapshotFlow:BOOT.static && routing}).then(()=>{nativeMagpiePost(component,{type:'svc-magpie-active',active:!!component.getClientRects().length});}).catch(error=>{component.magpieReady=null;component.textContent=t('a_fail',{e:error.message});console.error(error);});
   } else if (!useSnapshot && refresh && component.magpieReload) component.magpieReady=component.magpieReload();
   return component.magpieReady;
 }
@@ -7172,10 +7330,10 @@ function renderMasking() {
   if (!body || !sampled) return;
   const stamp = state.data?.sampledAt;
   const date = typeof stamp === 'number' && stamp > 0 ? new Date(stamp * 1000) : null;
-  sampled.hidden = !(date && Number.isFinite(+date));
-  sampled.innerHTML = sampled.hidden ? '' : `${maskingText('sampled')} <time datetime="${date.toISOString()}">${escHtml(date.toLocaleString(LOCALE_TAG, {
+  const sampledText = date && Number.isFinite(+date) ? `${maskingText('sampled')} ${date.toLocaleString(LOCALE_TAG, {
     timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short',
-  }))}</time>`;
+  })}` : '';
+  sampledInfoText(sampled, sampledText);
   const summary = state.data?.periods?.[state.period];
   if (sampled.hidden || !summary || !['masked', 'distinct', 'requests'].every(key => maskingCount(summary[key]))) {
     delete body.dataset.maskingDrawn;
@@ -7291,6 +7449,55 @@ function initUsagePage() {
   }
   select(curUsageTab);refreshUsagePage();
 }
+function paintHomeRoutes(host, rows, count, fallback, snapshot = false) {
+  function routeLaneIcon(src) {
+    if (typeof src !== 'string' || !/^(?:\/static\/magpie-native\/icons\/[a-zA-Z0-9_-]+\.(?:png|svg)|\/api\/magpie\/native\/icons\/[a-f0-9]+\.(?:png|svg|webp))$/.test(src)) return '';
+    return `<img class="hp-route-native-icon" src="${escAttr(src)}" alt="">`;
+  }
+  if (snapshot && !rows.length) {
+    const markup = `<p class="gempty">${escHtml(t('hp_route_' + fallback))}</p>`;
+    if (host.routeMarkup !== markup) { host.routeMarkup = markup; host.innerHTML = markup; }
+    return;
+  }
+  const paint = () => {
+    const wire = `<svg class="hp-route-wire" viewBox="0 0 44 14" preserveAspectRatio="none" aria-hidden="true"><path d="M1 10 H12 C19 10 25 4 32 4 H43"/><path class="signal" pathLength="100" d="M1 10 H12 C19 10 25 4 32 4 H43"/></svg>`;
+    const markup = Array.from({length:snapshot ? rows.length : 3}, (_, i) => {
+      const row = rows[i];
+      if (!row) return `<div class="hp-route-lane idle" ${i ? 'aria-hidden="true"' : ''}><span class="hp-route-index" aria-hidden="true">0${i+1}</span><span>${!i ? escHtml(t('hp_route_' + fallback)) : '—'}</span></div>`;
+      const parts = [`<span class="hp-route-part agent" title="${escAttr(row.agent || '—')}">${routeLaneIcon(row.agentIcon)}<span>${escHtml(row.agent || '—')}</span></span>`, `<span class="hp-route-part group" title="${escAttr(row.group || '—')}">${escHtml(row.group || '—')}</span>`, `<span class="hp-route-part model" title="${escAttr(row.model || '—')}">${routeLaneIcon(row.providerIcon)}<span>${escHtml(row.model || '—')}</span></span>`].join(wire);
+      const status = row.time
+        ? `<time datetime="${row.time.toISOString()}" title="${escAttr(row.time.toLocaleString(LOCALE_TAG))}">${escHtml(row.time.toLocaleTimeString(LOCALE_TAG, {hour:'2-digit', minute:'2-digit'}))}</time>`
+        : escHtml(t('hp_route_' + row.state));
+      return `<div class="hp-route-lane" data-state="${escAttr(row.state)}"><span class="hp-route-index" aria-hidden="true">0${i+1}</span><div class="hp-route-path">${parts}</div><span class="hp-route-state" data-state="${escAttr(row.state)}">${status}${i === 0 && count > 3 ? ` <small title="${escAttr(t('hp_route_more_active'))}">+${count - 3}</small>` : ''}</span></div>`;
+    }).join('');
+    if (host.routeMarkup !== markup) { host.routeMarkup = markup; host.innerHTML = markup; }
+  };
+  paint();
+}
+
+function renderHomeRoutingSnapshot(machine) {
+  const section = $('hp-live-routing'), host = $('hp-live-routing-view'), note = $('hp-routing-note');
+  if (!section || !host || !note) return;
+  section.hidden = false;
+  const data = machineSnapshotPage(machine)?.magpieRouting;
+  const label = value => typeof value === 'string' ? value.trim().slice(0, 120) : '';
+  const rows = data?.ok && Array.isArray(data.routes) ? data.routes
+    .filter(route => route?.done === true)
+    .map(route => ({
+      agent: label(route.agent), group: label(route.group?.ref) || label(route.model), model: label(route.served),
+      state: 'recent', time: typeof route.time === 'string' ? new Date(route.time) : null,
+    }))
+    .filter(row => row.time && Number.isFinite(+row.time))
+    .sort((a, b) => b.time - a.time).slice(0, 3) : [];
+  section.dataset.snapshot = 'true';
+  section.querySelector('#hp-live-routing-title > span').textContent = t('hp_route_snapshot_title');
+  const timestamp = Number(data?.fetched_at || machine?.generated_at);
+  const noteLabel = t(data?.fetched_at ? 'hp_route_snapshot_note' : 'hp_route_snapshot_generated');
+  sampledInfo(note, noteLabel, `${noteLabel}${data?.stale ? ' · ' + t('pr_stale') : ''}`,
+    data?.ok && Number.isFinite(timestamp) && timestamp > 0 ? new Date(timestamp * 1000) : null);
+  paintHomeRoutes(host, rows, 0, data?.ok ? 'snapshot_empty' : 'offline', true);
+}
+
 function startHomeRoutes() {
   const host = $('hp-live-routing-view'), section = $('hp-live-routing');
   if (!host || !section || BOOT.static || BOOT.readonly || !((isMobile() ? page === 0 : curCat === 'home'))) return;
@@ -7298,24 +7505,10 @@ function startHomeRoutes() {
   if (host.dataset.ready) return;
   host.dataset.ready = '1';
   let busy = false, visible = false;
-  function routeLaneIcon(src) {
-    if (typeof src !== 'string' || !/^(?:\/static\/magpie-native\/icons\/[a-zA-Z0-9_-]+\.(?:png|svg)|\/api\/magpie\/native\/icons\/[a-f0-9]+\.(?:png|svg|webp))$/.test(src)) return '';
-    return `<img class="hp-route-native-icon" src="${escAttr(src)}" alt="">`;
-  }
   host.addEventListener('error', event => {
     if (event.target.matches?.('.hp-route-native-icon')) event.target.hidden = true;
   }, true);
-  function paint(rows, count, fallback) {
-    const wire = `<svg class="hp-route-wire" viewBox="0 0 44 14" preserveAspectRatio="none" aria-hidden="true"><path d="M1 10 H12 C19 10 25 4 32 4 H43"/><path class="signal" pathLength="100" d="M1 10 H12 C19 10 25 4 32 4 H43"/></svg>`;
-    const markup = Array.from({length:3}, (_, i) => {
-      const row = rows[i];
-      if (!row) return `<div class="hp-route-lane idle" ${i ? 'aria-hidden="true"' : ''}><span class="hp-route-index" aria-hidden="true">0${i+1}</span><span>${!i ? escHtml(t('hp_route_' + fallback)) : '—'}</span></div>`;
-      const parts = [`<span class="hp-route-part agent" title="${escAttr(row.agent || '—')}">${routeLaneIcon(row.agentIcon)}<span>${escHtml(row.agent || '—')}</span></span>`, `<span class="hp-route-part group" title="${escAttr(row.group || '—')}">${escHtml(row.group || '—')}</span>`, `<span class="hp-route-part model" title="${escAttr(row.model || '—')}">${routeLaneIcon(row.providerIcon)}<span>${escHtml(row.model || '—')}</span></span>`].join(wire);
-      return `<div class="hp-route-lane" data-state="${escAttr(row.state)}"><span class="hp-route-index" aria-hidden="true">0${i+1}</span><div class="hp-route-path">${parts}</div><span class="hp-route-state" data-state="${escAttr(row.state)}">${escHtml(t('hp_route_' + row.state))}${i === 0 && count > 3 ? ` <small title="${escAttr(t('hp_route_more_active'))}">+${count - 3}</small>` : ''}</span></div>`;
-    }).join('');
-    if (host.routeMarkup !== markup) { host.routeMarkup = markup; host.innerHTML = markup; }
-  }
-  paint([], 0, 'loading');
+  paintHomeRoutes(host, [], 0, 'loading');
   async function refresh() {
     if (busy || !visible || document.hidden || !(isMobile() ? page === 0 : curCat === 'home')) return;
     busy = true;
@@ -7323,14 +7516,30 @@ function startHomeRoutes() {
       const response = await fetch('/api/magpie/home-routes', {cache:'no-store', signal:AbortSignal.timeout(20000)});
       if (!response.ok) throw new Error();
       const data = await response.json();
-      paint(data.rows, data.activeCount, 'idle');
-    } catch (_) { paint([], 0, 'offline'); }
+      paintHomeRoutes(host, data.rows, data.activeCount, 'idle');
+    } catch (_) { paintHomeRoutes(host, [], 0, 'offline'); }
     finally { busy = false; }
   }
   new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; if (visible) refresh(); }).observe(section);
   document.addEventListener('visibilitychange', refresh);
   setInterval(refresh, 4000);
 }
+function renderHomeSnapshotTotals(projection) {
+  const counts = {
+    'hp-total-svc-count': projection?.apiData?.services,
+    'hp-total-agent-count': projection?.runtimesData?.agents,
+    'hp-total-repo-count': projection?.reposData?.repos,
+  };
+  for (const [id, rows] of Object.entries(counts)) {
+    const counter = $(id);
+    if (counter) counter.textContent = Array.isArray(rows) ? rows.length.toLocaleString(LOCALE_TAG) : '—';
+  }
+  const status = $('hp-server-status');
+  const at = Number(projection?.sysData?.sampled_at);
+  sampledInfo(status, t('monitor_snapshot'), `${t('monitor_snapshot')}${projection?.sysData?.stale ? ' · ' + t('pr_stale') : ''}`,
+    Number.isFinite(at) && at > 0 ? new Date(at * 1000) : null);
+}
+
 function renderHomeQuotas(accounts) {
   const list = $('hp-quota-list'), note = $('hp-quota-note');
   if (!list || !note) return;
@@ -7382,14 +7591,17 @@ async function refreshHomeUsage(force = false) {
   try {
     const machine = await readMachineSnapshot(force);
     const projection = machineSnapshotPage(machine);
+    if (BOOT.static) {
+      renderHomeRoutingSnapshot(machine);
+      if (publicGithubView() === 'home') renderPublicGithubView('home');
+    }
+    renderHomeSnapshotTotals(projection);
+    if (BOOT.static || !magpieUpdateUI.data) renderMagpieUpdateOffer(projection?.magpieUpdate);
     const d = projection?.magpieUsagePeriods?.today || projection?.magpieUsage;
     homeUsageAt = Date.now();
     renderHomeQuotas(projection?.homeQuotas);
     const freshness = $('hp-usage-freshness');
-    if (freshness) {
-      freshness.textContent = magpieSnapshotFreshnessText(machine);
-      freshness.hidden = !freshness.textContent;
-    }
+    sampledInfoText(freshness, magpieSnapshotFreshnessText(machine));
     if (!BOOT.static && projection?.sysData) renderSys(projection.sysData);
     if (!BOOT.static && machine && displayedChartSnapshot !== machine.generated_at) {
       displayedChartSnapshot = machine.generated_at;
@@ -9182,7 +9394,7 @@ function loadExtensions() {
   const panel = $('extensions-page'), nav = $('extensions-subnav'), button = $('extensions-refresh');
   if (!panel || !nav || !button) return;
   panel.hidden = false;
-  button.hidden = !!BOOT.static;
+  button.hidden = false;
   if (!nav.dataset.bound) {
     nav.dataset.bound = '1';
     const select = tab => {
@@ -9204,7 +9416,13 @@ function loadExtensions() {
       select(tab);
       $('extensions-tab-' + tab).focus();
     });
-    button.addEventListener('click', loadExtensions);
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        if (BOOT.static) await loadStaticMachineSnapshot(true);
+        loadExtensions();
+      } finally { button.disabled = false; }
+    });
   }
   for (const tab of EXTENSION_TABS) {
     const selected = tab === extensionTab;
@@ -9220,7 +9438,6 @@ function loadExtensions() {
 
 let extensionSkillAgent = 'all';
 let extensionUsageWindow = '7';
-const extensionCatalogQuery = {mcp: '', skills: ''};
 let extensionUsageData = null;
 
 // Public catalog + real skill usage, read-only. The snapshot carries only
@@ -9300,12 +9517,8 @@ function renderExtensionCatalog(view, tab, mode) {
   const agentChip = (id, label, count, active) =>
     `<button type="button" class="chip${active ? ' active' : ''}" aria-pressed="${active}" data-ext-agent="${escAttr(id)}">${escHtml(label)} <span>${count}</span></button>`;
   if (tab === 'skills' && !mode.rows.some(row => (row.agents || []).includes(extensionSkillAgent))) extensionSkillAgent = 'all';
-  const visible = () => {
-    const query = extensionCatalogQuery[tab].trim().toLocaleLowerCase(LOCALE_TAG);
-    return mode.rows.filter(row =>
-      (tab !== 'skills' || extensionSkillAgent === 'all' || (row.agents || []).includes(extensionSkillAgent)) &&
-      (!query || [row.name, row.description || ''].join(' ').toLocaleLowerCase(LOCALE_TAG).includes(query)));
-  };
+  const visible = () => mode.rows.filter(row =>
+    tab !== 'skills' || extensionSkillAgent === 'all' || (row.agents || []).includes(extensionSkillAgent));
   const chips = () => {
     if (tab !== 'skills' || !mode.agents.length) return '';
     const counts = new Map();
@@ -9329,10 +9542,7 @@ function renderExtensionCatalog(view, tab, mode) {
   const stamp = Number.isSafeInteger(mode.sampledAt) && mode.sampledAt > 0
     ? new Date(mode.sampledAt * 1000).toLocaleString(LOCALE_TAG) : '';
   view.innerHTML = `${tab === 'skills' ? '<div data-ext-ranking></div>' : ''}
-    <div class="ext-catalog-tools">
-      <label class="ext-catalog-search"><input type="search" value="${escAttr(extensionCatalogQuery[tab])}" placeholder="${escAttr(t('extensions_library_search'))}" aria-label="${escAttr(t('extensions_library_search'))}" data-ext-search></label>
-      <p class="page-hint" role="status" data-ext-count></p>
-    </div>
+    <div class="ext-catalog-tools"><p class="page-hint" role="status" data-ext-count></p></div>
     ${mode.static && Number.isSafeInteger(mode.hidden) && mode.hidden > 0 ? `<p class="page-hint">${escHtml(t('extensions_catalog_hidden', {n:mode.hidden}))}</p>` : ''}
     ${tab === 'mcp' ? `<p class="page-hint ext-catalog-note">${escHtml(t('extensions_mcp_note'))}</p>` : ''}
     ${chips()}<ul class="ext-library-list"></ul>`;
@@ -9343,10 +9553,6 @@ function renderExtensionCatalog(view, tab, mode) {
       ? ' · ' + t(mode.static ? 'extensions_catalog_static' : 'extensions_catalog_live', {time:stamp}) : '');
     list.innerHTML = rows.map(rowHtml).join('') || `<li class="gempty">${escHtml(t('extensions_library_empty'))}</li>`;
   };
-  view.querySelector('[data-ext-search]').addEventListener('input', event => {
-    extensionCatalogQuery[tab] = event.target.value;
-    draw();
-  });
   const filters = [...view.querySelectorAll('[data-ext-agent]')];
   for (const chip of filters) chip.addEventListener('click', () => {
     extensionSkillAgent = chip.dataset.extAgent;
@@ -9571,6 +9777,7 @@ initLogAgentPicker();   // 延后到这里: escHtml 等 const 已初始化(避�
 initLanguageMenu();
 bindRepoShareDialog();
 initLoginButton();
+initMagpieUpdate();
 setupMagpieLinks();
 renderMonthCalendar();
 bindGithubYearPills();
@@ -9790,7 +9997,16 @@ function ciRenderList() {
   const box=$('th-tasks'); if(!box)return;
   $('tmux-panel')?.classList.add('ci-mode');
   const data=CI.data || {}, publicOnly=BOOT.static || !!data.publicSnapshot, items=ciItems(), filtered=ciFiltered();
-  const badge=$('n-ttab-tasks');if(badge)badge.textContent=items.filter(i=>i.state==='OPEN').length;
+  const badge = $('n-ttab-tasks');
+  if (BOOT.static && data.error === 'private_repository_unavailable') {
+    if (badge) badge.textContent = '';
+    CI.selected = null;
+    $('th-detail')?.replaceChildren();
+    box.innerHTML = `<p class="gempty">${escHtml(t('ci_private_tasks'))}</p>`;
+    ciLayout();
+    return;
+  }
+  if (badge) badge.textContent = items.filter(i=>i.state==='OPEN').length;
   box.innerHTML=`<div class="ci-toolbar"><div class="filters">${['OPEN','CLOSED','ALL'].map(s=>`<button type="button" class="chip ${CI.state===s?'active':''}" data-ci-state="${s}">${escHtml(t('ci_'+s.toLowerCase()))} ${items.filter(i=>s==='ALL'||i.state===s).length}</button>`).join('')}</div>
     ${publicOnly?'':`<details class="ci-label-filter"><summary>${escHtml(t('ci_labels'))}${CI.label?' · '+escHtml(CI.label):''}</summary><div class="filters"><button type="button" class="chip" data-ci-label="">${escHtml(t('ci_all'))}</button>${[...new Set(items.flatMap(i=>i.labels||[]))].sort().map(l=>`<button type="button" class="chip ${CI.label===l?'active':''}" data-ci-label="${escAttr(l)}">${escHtml(l)}</button>`).join('')}</div></details>`}
     ${data.ok ? `<p class="page-hint">${data.stale?'⚠ ':''}${data.updated_at?escHtml(new Date(data.updated_at*1000).toLocaleString(LOCALE_TAG)):''}${data.stale?' · '+escHtml(t('ci_stale')):''}</p>` : ''}</div>
@@ -9929,7 +10145,6 @@ function initSvcSubnav() {
   bar.dataset.wired = "1";
   bar.addEventListener("click",e=>{const b=e.target.closest("[data-sv]");if(b)selectSvcView(b.dataset.sv);});
   $("svc-manage-tools")?.addEventListener("click",e=>{const b=e.target.closest("[data-svc-mode]");if(b)selectSvcView(b.dataset.svcMode);});
-  $("svc-search")?.addEventListener("input",e=>{svcView.query=e.target.value;applyFilter();});
   $("svc-refresh")?.addEventListener("click",()=>load(false));
   document.querySelectorAll("[data-svc-sort]").forEach(b=>b.addEventListener("click",()=>{svcView.sort=b.dataset.svcSort;applyFilter();}));
   syncSvcView();
@@ -10089,12 +10304,9 @@ function mountPullRequests(panel, state) {
     <div class="pr-desk-actions"><button class="btn" id="pr-refresh" type="button">${escHtml(t('refresh'))}</button>${BOOT.static ? '' : `<button class="btn pr-primary" id="pr-nudge" type="button">${escHtml(t('pr_nudge'))}</button>`}</div></div>
     ${BOOT.static ? '' : '<p id="pr-nudge-progress" class="page-hint" role="status" hidden></p>'}
     <div id="pr-summary" class="pr-summary"></div>
-    <div class="page-tools pr-tools"><input id="pr-search" type="search" placeholder="${escAttr(t('pr_search'))}" aria-label="${escAttr(t('pr_search'))}">
-    <select id="pr-repo" aria-label="${escAttr(t('pr_repo'))}"></select>
+    <div class="page-tools pr-tools"><select id="pr-repo" aria-label="${escAttr(t('pr_repo'))}"></select>
     </div><div class="pr-filters" id="pr-filters"></div><div id="pr-list"></div>`;
-  $('pr-search').value = state.query;
   svcSelect($('pr-repo'));
-  $('pr-search').addEventListener('input', e=>{state.query=e.target.value;renderPullRequests();});
   $('pr-repo').addEventListener('change', e=>{state.repo=e.target.value;renderPullRequests();});
   $('pr-refresh')?.addEventListener('click', BOOT.static ? () => schedulePublicGithub(true) : loadPullRequests);
   $('pr-nudge')?.addEventListener('click', openPrNudge);
@@ -10119,7 +10331,7 @@ function updatePullRequests() {
 function renderPullRequests() {
   const state=prState(), d=state.data || {}, list=$('pr-list');
   if (!list) return;
-  const items=(d.items || []).filter(p=>(!state.repo || p.repo===state.repo) && `${p.title} ${p.repo} #${p.number}`.toLowerCase().includes(state.query.toLowerCase()));
+  const items=(d.items || []).filter(p=>!state.repo || p.repo===state.repo);
   const matches=(p,c)=> c==='all' || (c==='open' ? !['merged','closed'].includes(p.category) : p.category===c);
   const filterButton = (c, style) => `<button type="button" class="${style}" data-prcat="${c}" aria-pressed="${state.category === c}"><span>${escHtml(t('pr_'+c))}</span><b>${items.filter(p=>matches(p,c)).length.toLocaleString(LANG)}</b></button>`;
   $('pr-summary').innerHTML = d.ok ? ['open','action','review','merged'].map(c=>filterButton(c,'pr-stat')).join('') : '';

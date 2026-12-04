@@ -30,10 +30,13 @@
   };
   const runtimeCSS=`
     :host { display:block; min-width:0; color:var(--text-title); font-family:inherit; }
+    :host .mp-native-body input[type="search"] { display:none !important; }
     .mp-native-html { --bg:var(--svc-bg); --card:var(--svc-card); --card-2:var(--svc-hover); --fg:var(--svc-fg); --fg-2:var(--svc-text); --muted:var(--svc-muted); --faint:var(--svc-muted); --line:var(--svc-line); --line-2:var(--svc-line); --accent:var(--svc-accent); --font:var(--svc-font); --font-choice:var(--svc-font); --font-ui:var(--svc-font); color:var(--fg); font:13px/1.5 var(--svc-font); height:auto; min-width:0; }
     .mp-native-body { display:block !important; height:auto !important; min-height:0 !important; min-width:0 !important; width:100%; margin:0 !important; padding:0 !important; overflow:visible !important; background:transparent !important; font-family:var(--svc-font) !important; }
     .mp-native-body > .view { position:relative !important; inset:auto !important; width:100%; height:auto !important; min-height:0 !important; max-height:none !important; overflow:visible !important; margin:0 !important; padding:0 !important; }
     .mp-native-body > .view[hidden] { display:none !important; }
+    :host(.magpie-snapshot-flow) .rt-wires path.lit { stroke-dasharray:3 5; animation:rtflow 1.5s linear infinite; }
+    @media (prefers-reduced-motion:reduce) { :host(.magpie-snapshot-flow) .rt-wires path.lit { animation:none; } }
     :host(.magpie-topology-only) #view-routing > :not(.row-head):not(#rt),
     :host(.magpie-topology-only) #view-routing .row-head > button,
     :host(.magpie-topology-only) #rt > :not(.rt-top):not(.rt-stage):not(.rt-off) { display:none !important; }
@@ -199,6 +202,7 @@
     const [code,styles]=await Promise.all([Promise.all(scripts.map(src=>text(new URL(src,base).href))),Promise.all(css.map(src=>text(new URL(src,base).href)))]);
     const root=host.shadowRoot || host.attachShadow({mode:'open'});root.replaceChildren();tokens(host);
     host.classList.toggle('magpie-topology-only', !!options.topologyOnly);
+    host.classList.toggle('magpie-snapshot-flow', !!options.showSnapshotFlow);
     const html=document.createElement('div');html.className='mp-native-html';
     if(options.groupEditor)html.setAttribute('data-svc-group-edit','');
     const head=document.createElement('div');head.hidden=true;

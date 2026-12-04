@@ -56,8 +56,16 @@ const clockAndSnapshots = `(() => {
     sysData:{cpu_usage:21 + n, mem:{percent:37}, disk:{percent:44}, sampled_at:stamp + n},
     homeQuotas:[{name:'Example quota', provider:'demo', windows:[{name:'Daily', remaining:71}]}],
     magpieUsage:usage, magpieUsagePeriods:{today:usage, all:usage},
-    magpieRouting:{ok:true, totals:{requests:42}, routes:[{seq:1, served:'Snapshot route', done:true}]},
-    magpieGroupPreview:[{name:'Snapshot group', routing:'order', members:[], rules:[]}],
+    magpieRouting:{ok:true, totals:{requests:42}, routes:[
+      {seq:2, agent:'pi', model:'group/example', served:'Snapshot route', done:true, status:200,
+        time:new Date((stamp + n)*1000).toISOString(), account:'PRIVATE ROUTE DETAIL'},
+      {seq:1, agent:'pi', served:'Pending route', done:false}]},
+    goalsData:{events:[{kind:'complete',src:'done',ts:stamp-100,text:'PRIVATE GOAL DETAIL'},
+      {kind:'other',src:'watchdog',ts:stamp-120,text:'PRIVATE WATCHDOG DETAIL'}]},
+    magpieGroupPreview:[{name:'Snapshot group', routing:'order', members:[
+      {name:'codex/gpt-6-luna',off:false},{name:'deepseek/v4.1',off:true},
+      {name:'group/another',off:false,weight:75}],
+      rules:[{tokens:1000,images:true,targets:['codex/gpt-6-luna']}],ready:true,disabled:false}],
     magpieProviders:{ok:true, providers:[{id:'demo', name:'Snapshot provider', models:[]}]},
     runtimesData:{agents:[{id:'demo', name:'Snapshot agent', installed:true, procs:1}]},
     vmsDetail:{101:{ok:true, vmid:101, name:'Snapshot VM', status:'running', cpu_usage:12}},
@@ -132,7 +140,7 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
       } catch { res.writeHead(404).end(); }
     }).listen(0, '127.0.0.1');
     await once(server, 'listening');
-    chrome = spawn(process.env.CHROME || 'google-chrome', ['--headless', '--disable-extensions', '--disable-dev-shm-usage', '--no-sandbox', '--disable-background-networking', '--remote-debugging-port=0', `--user-data-dir=${join(dir, 'profile')}`, 'about:blank'], {stdio: 'ignore'});
+    chrome = spawn(process.env.CHROME || 'google-chrome', ['--headless', '--disable-extensions', '--disable-dev-shm-usage', '--no-sandbox', '--disable-background-networking', '--disable-back-forward-cache', '--remote-debugging-port=0', `--user-data-dir=${join(dir, 'profile')}`, 'about:blank'], {stdio: 'ignore'});
     const port = await until(async () => (await readFile(join(dir, 'profile', 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0]);
     const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
     const page = pages.find(item => item.type === 'page' && item.url === 'about:blank') || pages.find(item => item.type === 'page');
@@ -148,7 +156,7 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     const send = async (method, params) => {
       const requestId = ++id;
       const response = await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(`Chrome did not respond to ${method} ${params?.expression?.slice(0, 160) || ''}`)); }, 8000);
+        const timer = setTimeout(() => { pending.delete(requestId); reject(new Error(`Chrome did not respond to ${method} ${params?.url || params?.expression?.slice(0, 160) || ''}`)); }, 12000);
         pending.set(requestId, result => { clearTimeout(timer); resolve(result); });
         ws.send(JSON.stringify({id:requestId, method, params}));
       });
@@ -209,17 +217,20 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     const checkImageDialog = async closeWithEscape => {
       assert.equal(await evaluate(`document.querySelectorAll('.act-img-open').length`), 1);
       await clickVisible('.act-img-open');
-      await until(() => evaluate(`!!document.querySelector('#act-img-dialog:modal .act-img-item img')?.naturalWidth`));
+      await until(() => evaluate(`!!document.querySelector('#act-img-dialog:modal #act-img-main')?.naturalWidth`));
       assert.equal(await evaluate(`(() => { const d=document.querySelector('#act-img-dialog'); const r=d.getBoundingClientRect();
         return r.left >= 0 && r.right <= innerWidth && d.scrollWidth <= d.clientWidth; })()`), true);
-      assert.deepEqual(await evaluate(`[...document.querySelectorAll('.act-img-item,#act-img-commit,#act-img-repo')].map(a=>a.href)`), [
-        shotUrl.replace(imageRoot, 'https://github.com/example-owner/demo/blob/'),
-        removedUrl.replace(imageRoot, 'https://github.com/example-owner/demo/blob/'),
+      assert.equal(await evaluate(`document.querySelectorAll('.act-img-item').length`), 2);
+      assert.equal(await evaluate(`document.querySelector('#act-img-file').href`), shotUrl.replace(imageRoot, 'https://github.com/example-owner/demo/blob/'));
+      await evaluate(`document.querySelectorAll('.act-img-item')[1].click()`);
+      await until(() => evaluate(`document.querySelector('#act-img-position').textContent === '2 / 2'`));
+      assert.equal(await evaluate(`document.querySelector('#act-img-file').href`), removedUrl.replace(imageRoot, 'https://github.com/example-owner/demo/blob/'));
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll('#act-img-commit,#act-img-repo')].map(a=>a.href)`), [
         'https://github.com/example-owner/demo/commit/'+'b'.repeat(40),
         'https://github.com/example-owner/demo',
       ]);
       if (closeWithEscape) {
-        await until(() => evaluate(`!document.querySelectorAll('.act-img-unavailable')[1].hidden`));
+        await until(() => evaluate(`document.querySelector('#act-img-main').hidden`));
         await send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape', windowsVirtualKeyCode:27});
       } else await clickVisible('#act-img-close');
       await until(() => evaluate(`!document.querySelector('#act-img-dialog').open && document.activeElement.matches('.act-img-open')`));
@@ -262,6 +273,12 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     assert.equal(await evaluate('fx.reads'), 1);
     await until(() => evaluate(`document.querySelector('#sysbar').innerText.includes('22.0%') && document.querySelector('#hp-usage-kpis').innerText.includes('42')`));
     assert.equal(await evaluate(`document.querySelector('#hp-quota-list').innerText.includes('Example quota')`), true);
+    await until(() => evaluate(`document.querySelector('#hp-live-routing:not([hidden]) .hp-route-lane[data-state=recent]')`));
+    assert.equal(await evaluate(`document.querySelector('#hp-live-routing-title').innerText.includes('Routing snapshot') &&
+      document.querySelectorAll('#hp-live-routing .hp-route-lane[data-state]').length === 1 &&
+      !/Pending route|PRIVATE ROUTE DETAIL/.test(document.querySelector('#hp-live-routing').innerText)`), true);
+    assert.equal(await evaluate(`document.querySelector('#hp-routing-note time')?.dateTime === new Date(fx.machinePayload.generated_at*1000).toISOString()`), true);
+    assert.equal(await evaluate(`document.querySelector('#hp-total-agent-count').textContent`), '1');
     await until(() => evaluate(`document.querySelector('#hp-usage-freshness')?.innerText.includes('Magpie cache write time:')`));
     assert.equal(await evaluate(`document.documentElement.classList.contains('is-readonly')`), true);
     assert.deepEqual(await evaluate(`[...document.querySelectorAll('#catbar .cat')].map(b=>b.dataset.cat)`), ['home','activity','agent','usage','extensions']);
@@ -292,6 +309,10 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     await checkPieDialogs();
     await evaluate(`location.hash = 'cat=activity&tab=feed'`);
     await until(() => evaluate(`document.querySelector('#activity-body').innerText.includes('Push 1')`));
+    await until(() => evaluate(`document.querySelectorAll('#activity-body .act-card-event').length === 1 &&
+      document.querySelector('#activity-body .act-card-event').textContent.includes('Watchdog') &&
+      !document.querySelector('[data-af=done], #hp-activity-log [data-filter=goal]')`));
+    assert.equal(await evaluate(`!document.querySelector('#activity-body').textContent.includes('PRIVATE GOAL DETAIL') && document.querySelector('[data-af=local]').hidden`), true);
     assert.deepEqual(imageRequests, []);
     await checkImageDialog(true);
     assert.deepEqual(new Set(imageRequests), new Set([shotUrl, removedUrl]));
@@ -300,10 +321,11 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     assert.equal(await evaluate('fx.reads'), 2);
     await evaluate(`document.querySelector('[data-acttab=prs]').click()`);
     await until(() => evaluate(`document.querySelector('#pr-list')?.innerText.includes('Browser PR 2')`));
-    await evaluate(`document.querySelector('#pr-search').value = 'Browser'; document.querySelector('#pr-search').dispatchEvent(new Event('input')); document.querySelector('#pr-search').focus()`);
+    assert.equal(await evaluate(`!!document.querySelector('#pr-search, #svc-search, [data-ext-search]')`), false);
+    await evaluate(`document.querySelector('#pr-repo').focus()`);
     await evaluate(`fx.payload = fx.build(3); fx.advance(121000);`);
     await until(() => evaluate(`document.querySelector('#pr-list').innerText.includes('Browser PR 3')`));
-    assert.equal(await evaluate('document.activeElement.id'), 'pr-search');
+    assert.equal(await evaluate('document.activeElement.id'), 'pr-repo');
     await evaluate(`fx.visibility(true); fx.advance(121000); window.dispatchEvent(new Event('focus'));`);
     assert.equal(await evaluate('fx.reads'), 3);
     await evaluate(`fx.payload = null; fx.visibility(false); window.dispatchEvent(new Event('focus'));`);
@@ -372,10 +394,8 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
     for (const [width, height, mobile] of [[1440,900,false], [390,844,true]]) {
       await send('Emulation.setDeviceMetricsOverride', {width,height,mobile,deviceScaleFactor:1});
       for (const [route, selector, text] of [
-        ['agent&atab=runtimes', '#rt', 'Snapshot route'],
-        ['agent&atab=routing', '#rt', 'Snapshot route'],
+        ['agent&atab=routing', '#magpie-native-routing', 'Snapshot route'],
         ['agent&atab=groups', '#agent-view-groups', 'Snapshot group'],
-        ['agent&atab=providers', '#rt', 'Snapshot route'],
         ['usage&utab=usage', '#mp-kpis', '42'],
         ['extensions', '#extensions-nodes', 'Snapshot node'],
       ]) {
@@ -384,9 +404,18 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
           throw new Error(`${route} at ${width} did not render: ${JSON.stringify(await evaluate('window.fx?.errors'))}`, {cause:error});
         });
         assert.equal(await fits(), true, route);
+        if (route === 'agent&atab=groups') {
+          assert.equal(await evaluate(`document.querySelectorAll('.mp-group-preview-card').length`), 1);
+          assert.equal(await evaluate(`document.querySelectorAll('.mp-group-avatar img').length >= 2 &&
+            document.querySelector('.mp-group-preview-card').textContent.includes('2/3')`), true);
+          await clickVisible('.mp-group-preview-card > summary');
+          assert.equal(await evaluate(`document.querySelector('.mp-group-preview-card').open &&
+            document.querySelector('.mp-group-preview-body').textContent.includes('gpt-6-luna')`), true);
+        }
         assert.deepEqual(await evaluate('fx.errors'), [], route);
         assert.equal(await evaluate(`!!document.querySelector('#btn-refresh-quota, [data-provider-switch], #pr-nudge')`), false, route);
         if (route === 'usage&utab=usage') {
+          assert.match(await evaluate(`document.querySelector('#mp-quota-grid').innerText`), /71%/);
           const fresh = await evaluate(`document.querySelector('#mp-fresh-time').textContent`);
           assert.match(fresh, /Snapshot generated/);
           assert.match(fresh, /Magpie cache write time:/);
@@ -417,7 +446,7 @@ with patch('svcdash.render.tools_conf', return_value={}), patch('svcdash.render.
           assert.equal(await evaluate(`document.querySelectorAll('#extensions-view-mcp .ext-library-entry').length`), 2);
           assert.match(await evaluate(`document.querySelector('#extensions-view-mcp').innerText`), /Names and details for 1 more/);
           assert.equal(await evaluate(`document.querySelectorAll('#extensions-view-mcp .ext-usage-list li').length`), 0);
-          assert.equal(await evaluate(`(() => { const input = document.querySelector('#extensions-view-mcp input'); input.focus(); input.value = 'browser'; input.dispatchEvent(new Event('input')); return document.activeElement === input && document.querySelectorAll('#extensions-view-mcp .ext-library-entry').length === 1; })()`), true);
+          assert.equal(await evaluate(`!document.querySelector('#extensions-view-mcp input[type="search"], #extensions-view-skills input[type="search"]')`), true);
           assert.equal(await fits(), true, 'MCP');
           await clickVisible('[data-ext-tab=skills]');
           assert.equal(await evaluate(`document.querySelectorAll('#extensions-view-skills .ext-library-entry').length`), 2);
