@@ -1,4 +1,5 @@
 const BOOT = window.__BOOT__ || {};
+const MAGPIE_GATEWAY_HOST = 'debian.tailb4776a.ts.net';
 function withSessionOptions(options = {}) {
   Object.defineProperty(options, "credentials", { value: "include", enumerable: true, configurable: true, writable: true });
   return options;
@@ -254,6 +255,13 @@ async function loadStaticMachineSnapshot(force = false) {
   BOOT.generatedAt = Number(value.generated_at) || 0;
   if (BOOT.static) renderMagpieUpdateOffer(page.magpieUpdate);
   lastUpdatedTs = BOOT.generatedAt * 1000;
+  const footerSnapshot = $('footer-snapshot');
+  const generated = new Date(lastUpdatedTs);
+  if (footerSnapshot && BOOT.generatedAt > 0 && Number.isFinite(+generated)) {
+    footerSnapshot.dateTime = generated.toISOString();
+    footerSnapshot.textContent = t('footer_snapshot_generated', {time: generated.toLocaleString(LOCALE_TAG)});
+    footerSnapshot.hidden = false;
+  }
   const updated = $('updated');
   if (updated && BOOT.generatedAt) updated.textContent = new Date(BOOT.generatedAt * 1000).toLocaleString({zh:'zh-CN',en:'en-US',ja:'ja-JP'}[lang]);
   return page;
@@ -527,7 +535,8 @@ window.addEventListener('svc-magpie-snapshot-updated', event => {
     ensureNativeMagpie(view).catch(() => {});
   }
 });
-const USAGE_TABS = ['magpie-usage', 'usage', 'masking'];
+const NATIVE_USAGE_TABS = { 'magpie-usage': 'usage', requests: 'requests', sessions: 'sessions', context: 'context' };
+const USAGE_TABS = [...Object.keys(NATIVE_USAGE_TABS), 'usage', 'masking'];
 let curUsageTab="magpie-usage";
 let homeUsageBusy=false,homeUsageAt=0;
 let githubHeatmapAt=0,githubHeatmapBusy=false,githubHeatmapAnimated=false;
@@ -1524,10 +1533,24 @@ async function fillCtl() {
 }
 
   document.querySelectorAll(".ctl-btn").forEach(b => b.addEventListener("click", () => doCtl(b)));
+function uiPrompt(message) {
+  const modal = $("ui-modal"), msg = $("ui-dialog-msg"), input = $("ui-dialog-input"), ok = $("ui-ok"), cancel = $("ui-cancel");
+  if (!modal || !msg || !input || !ok || !cancel) return Promise.resolve('');
+  msg.textContent = message; input.value = ''; input.hidden = false; modal.hidden = false; document.body.classList.add("modal-open");
+  return new Promise(resolve => {
+    let done = false;
+    const finish = value => { if (done) return; done = true; modal.hidden = true; input.hidden = true; document.body.classList.remove("modal-open"); cleanup(); resolve(value); };
+    const onKey = e => { if (e.key === "Escape") finish(''); if (e.key === "Enter") finish(input.value.trim()); };
+    const cleanup = () => { ok.removeEventListener("click", yes); cancel.removeEventListener("click", no); modal.removeEventListener("click", outside); document.removeEventListener("keydown", onKey); };
+    const yes = () => finish(input.value.trim()), no = () => finish(''), outside = e => { if (e.target === modal) finish(''); };
+    ok.addEventListener("click", yes); cancel.addEventListener("click", no); modal.addEventListener("click", outside); document.addEventListener("keydown", onKey); input.focus();
+  });
+}
 function uiConfirm(message) {
-  const modal = $("ui-modal"), msg = $("ui-dialog-msg"), ok = $("ui-ok"), cancel = $("ui-cancel");
+  const modal = $("ui-modal"), msg = $("ui-dialog-msg"), input = $("ui-dialog-input"), ok = $("ui-ok"), cancel = $("ui-cancel");
   if (!modal || !msg || !ok || !cancel) return Promise.resolve(false);
   msg.textContent = message;
+  if (input) { input.value = ''; input.hidden = true; }
   modal.hidden = false;
   document.body.classList.add("modal-open");
   return new Promise(resolve => {
@@ -1674,9 +1697,11 @@ async function hydrateFragments() {
 }
 
 function applyApiData(data) {
-  $("updated").textContent = new Date(data.updated * 1000).toLocaleString(LOCALE_TAG);
-  lastUpdatedTs = data.updated * 1000;
-  updateFooter(data.updated);
+  if (!BOOT.static) {
+    $("updated").textContent = new Date(data.updated * 1000).toLocaleString(LOCALE_TAG);
+    lastUpdatedTs = data.updated * 1000;
+    updateFooter(data.updated);
+  }
   services = data.services;
   renderToolchips();
   applyFilter();
@@ -1714,12 +1739,6 @@ async function load(alsoSys) {
         drawChart();
         syncStaticChartReplay();
         refreshHomeUsage(true);
-        if (BOOT.generatedAt) {
-          lastUpdatedTs = BOOT.generatedAt * 1000;
-          sampledInfo($('hp-resource-sampled'), t('monitor_snapshot'),
-            `${t('monitor_snapshot')}${Date.now() - lastUpdatedTs > 86400000 || BOOT.apiData?.stale || BOOT.sysData?.stale ? ' · ' + t('pr_stale') : ''}`,
-            new Date(lastUpdatedTs));
-        }
         if (curCat === 'agent') await refreshAgentsPage();
         if (curCat === 'usage') await refreshUsagePage(!!alsoSys);
         if (curCat === 'extensions') loadExtensions();
@@ -2796,7 +2815,6 @@ let vmPeriod = "hour", vmExpanded = null, vmHistory = Object.create(null);
 function sampledInfoText(el, text) {
   if (!el) return;
   el.hidden = !text;
-  el.classList.toggle('has-sample-info', !!text);
   if (!text) { el.replaceChildren(); return; }
   el.replaceChildren();
   const details = document.createElement('details');
@@ -2814,7 +2832,6 @@ function sampledInfoText(el, text) {
 function sampledInfo(el, label, body, time) {
   if (!el) return;
   el.hidden = !time || !Number.isFinite(+time);
-  el.classList.toggle('has-sample-info', !el.hidden);
   if (el.hidden) { el.replaceChildren(); return; }
   el.replaceChildren();
   const details = document.createElement('details');
@@ -5431,6 +5448,16 @@ function watchPageHeights() {
 // 字体加载完成与整页资源 load 后各补测一次(RO 兜底其余异步时机)
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(remeasureTrack);
 window.addEventListener("load", remeasureTrack);
+function syncTabbarLiquid() {
+  const bar = $('tabbar'), indicator = $('tabbar-liquid'), active = bar?.querySelector('.tab[aria-current="page"]');
+  if (!bar || !indicator || !active) return;
+  const bounds = bar.getBoundingClientRect(), tab = active.getBoundingClientRect();
+  indicator.style.width = `${tab.width}px`;
+  indicator.style.height = `${tab.height}px`;
+  indicator.style.transform = `translate3d(${tab.left - bounds.left - bar.clientLeft}px,${tab.top - bounds.top - bar.clientTop}px,0)`;
+}
+window.addEventListener('resize', () => requestAnimationFrame(syncTabbarLiquid), {passive:true});
+window.visualViewport?.addEventListener('resize', () => requestAnimationFrame(syncTabbarLiquid), {passive:true});
 function setPage(i, opts = {}) {
   if (!mobileTabs.includes(i)) i = 0;
   const previous = page;
@@ -5452,6 +5479,7 @@ function setPage(i, opts = {}) {
     if (active) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   });
+  requestAnimationFrame(syncTabbarLiquid);
   if (changed) activatePage(i);
   applyPagesX(true);
   if (i !== previous) scroller.scrollTop = opts.restoreScroll ? (mobileScroll.get(i) ?? 0) : 0;
@@ -6907,7 +6935,7 @@ function mpRouteDetail(route) {
 }
 
 function nativeMagpieTheme() { return document.documentElement.dataset.theme || (matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'); }
-function nativeMagpiePost(view,message) { view.magpieControl?.(message); }
+function nativeMagpiePost(view,message) { view?.magpieControl?.(message); }
 function staticMagpieEmpty() {
   return t("mp_snapshot_empty") || t('mp_empty');
 }
@@ -7005,7 +7033,7 @@ async function ensureNativeMagpie(view,refresh=false) {
     }
   } else snapshot = useSnapshot ? await loadStaticMagpieSnapshot(refresh) : null;
   if (useSnapshot && !snapshot) {
-    if (view==='usage') {
+    if (view==='usage' && curUsageTab === 'magpie-usage') {
       const page = machineSnapshotPage(await readMachineSnapshot());
       const data = page?.magpieUsagePeriods?.all?.ok ? page.magpieUsagePeriods.all : page?.magpieUsage;
       if (data?.ok && (data.calls || data.agents?.length || data.models?.length)) {
@@ -7025,19 +7053,21 @@ async function ensureNativeMagpie(view,refresh=false) {
     nativeMagpieViews[view]=component;
     if (view === 'usage') {
       const freshness=document.createElement('p');freshness.className='magpie-snapshot-freshness';freshness.id='magpie-native-freshness';
-      freshness.setAttribute('role','note');sampledInfoText(freshness, magpieSnapshotFreshnessText());
+      freshness.setAttribute('role','note');
       host.replaceChildren(freshness,component);
     } else host.replaceChildren(component);
     new IntersectionObserver(entries=>{for(const entry of entries)nativeMagpiePost(component,{type:'svc-magpie-active',active:entry.isIntersecting});}).observe(component);
   }
   if (view === 'usage') {
     const freshness=host.querySelector('#magpie-native-freshness');
-    sampledInfoText(freshness, magpieSnapshotFreshnessText());
+    const text=magpieSnapshotFreshnessText();
+    freshness.textContent=text;
+    freshness.hidden=!text;
   }
   if (!component.magpieReady || (useSnapshot && component.magpieSnapshot !== snapshot)) {
     component.magpieSnapshot = snapshot;
     component.magpieMachineFallback = usingRouteFallback;
-    component.magpieReady=window.mountSvcMagpie(component,{view:routing?'routing':view,groupEditor:groups,lang:LANG,theme:nativeMagpieTheme(),snapshot,showSnapshotFlow:BOOT.static && routing}).then(()=>{nativeMagpiePost(component,{type:'svc-magpie-active',active:!!component.getClientRects().length});}).catch(error=>{component.magpieReady=null;component.textContent=t('a_fail',{e:error.message});console.error(error);});
+    component.magpieReady=window.mountSvcMagpie(component,{view:routing?'routing':view,groupEditor:groups,lang:LANG,theme:nativeMagpieTheme(),snapshot,showSnapshotFlow:BOOT.static && routing,usageTab:view==='usage'?NATIVE_USAGE_TABS[curUsageTab]:undefined}).then(()=>{nativeMagpiePost(component,{type:'svc-magpie-active',active:!!component.getClientRects().length});}).catch(error=>{component.magpieReady=null;component.textContent=t('a_fail',{e:error.message});console.error(error);});
   } else if (!useSnapshot && refresh && component.magpieReload) component.magpieReady=component.magpieReload();
   if (usingRouteFallback) snapshotPromise.then(fresh => {
     if (fresh && component.magpieSnapshot === snapshot) {
@@ -7531,7 +7561,12 @@ async function refreshMasking(force = false) {
 
 async function refreshUsagePage(force=false) {
   if(curUsageTab==="masking")return refreshMasking(force);
-  if(curUsageTab==="magpie-usage")return ensureNativeMagpie("usage",force);
+  if (Object.hasOwn(NATIVE_USAGE_TABS, curUsageTab)) {
+    const tab = curUsageTab;
+    await ensureNativeMagpie('usage', force);
+    if (curUsageTab === tab) nativeMagpiePost(nativeMagpieViews.usage, {type:'svc-magpie-usage-tab', tab:NATIVE_USAGE_TABS[tab]});
+    return;
+  }
   return refreshMagpieUsage(force);
 }
 function initUsagePage() {
@@ -7540,7 +7575,11 @@ function initUsagePage() {
   bindTrendInteraction();
   if(BOOT.static && !BOOT.magpieUsagePeriods?.[curMagpiePeriod]?.ok){
     curMagpiePeriod=["all","30d","7d","today"].find(period=>BOOT.magpieUsagePeriods?.[period]?.ok) || "today";
-    $("mp-period-filters")?.querySelectorAll("[data-mpp]").forEach(chip=>chip.classList.toggle("active",chip.dataset.mpp===curMagpiePeriod));
+    $("mp-period-filters")?.querySelectorAll("[data-mpp]").forEach(chip => {
+      const active = chip.dataset.mpp === curMagpiePeriod;
+      chip.classList.toggle('active', active);
+      chip.setAttribute('aria-pressed', String(active));
+    });
   }
   const nav=$("usage-subnav");
   const select = tab => {
@@ -7549,9 +7588,14 @@ function initUsagePage() {
       const active = button.dataset.utab === tab;
       button.classList.toggle('active', active);
       button.setAttribute('aria-pressed', String(active));
+      if (active && nav.scrollWidth > nav.clientWidth) {
+        const item = button.getBoundingClientRect(), strip = nav.getBoundingClientRect();
+        if (item.left < strip.left) nav.scrollLeft += item.left - strip.left;
+        else if (item.right > strip.right) nav.scrollLeft += item.right - strip.right;
+      }
     });
     $('agent-view-usage').hidden = tab !== 'usage';
-    $('agent-view-magpie-usage').hidden = tab !== 'magpie-usage';
+    $('agent-view-magpie-usage').hidden = !Object.hasOwn(NATIVE_USAGE_TABS, tab);
     const maskingView = $('masking-view');
     if (maskingView) maskingView.hidden = tab !== 'masking';
   };
@@ -7666,10 +7710,6 @@ function renderHomeSnapshotTotals(projection) {
     const counter = $(id);
     if (counter) counter.textContent = Array.isArray(rows) ? rows.length.toLocaleString(LOCALE_TAG) : '—';
   }
-  const status = $('hp-server-status');
-  const at = Number(projection?.sysData?.sampled_at);
-  sampledInfo(status, t('monitor_snapshot'), `${t('monitor_snapshot')}${projection?.sysData?.stale ? ' · ' + t('pr_stale') : ''}`,
-    Number.isFinite(at) && at > 0 ? new Date(at * 1000) : null);
 }
 
 function renderHomeQuotas(accounts) {
@@ -7813,8 +7853,10 @@ function bindMagpieUsageControls() {
     mpFilters.addEventListener("click", async (e) => {
       const chip = e.target.closest(".chip");
       if (!chip || !chip.dataset.mpp) return;
-      mpFilters.querySelectorAll(".chip").forEach(c => c.classList.remove("active"));
-      chip.classList.add("active");
+      mpFilters.querySelectorAll('[data-mpp]').forEach(choice => {
+        choice.classList.toggle('active', choice === chip);
+        choice.setAttribute('aria-pressed', String(choice === chip));
+      });
       curMagpiePeriod = chip.dataset.mpp;
       await refreshMagpieUsage(true);
     });
@@ -8083,6 +8125,28 @@ function rtPollCtl() {
       if (!s || !s.running) { clearInterval(rtTimer); rtTimer = null; refreshAgentsPage(); }
     } catch (e) { clearInterval(rtTimer); rtTimer = null; }
   }, 2000);
+}
+function initMagpieConnectionCard() {
+  const card = $('magpie-connection-card');
+  if (!card) return;
+  const privateDashboard = !BOOT.static && !BOOT.readonly && !BOOT.publicOnly;
+  for (const [id, buttonId, path] of [
+    ['magpie-codex-url', 'magpie-codex-copy', '/v1'],
+    ['magpie-claude-url', 'magpie-claude-copy', ''],
+  ]) {
+    const value = $(id), host = value?.querySelector('.magpie-connection-host'), button = $(buttonId);
+    if (!value || !host || !button) continue;
+    if (privateDashboard) {
+      const address = `https://${MAGPIE_GATEWAY_HOST}:8443${path}`;
+      host.textContent = MAGPIE_GATEWAY_HOST;
+      value.title = address;
+      button.dataset.copy = address;
+      button.hidden = false;
+    } else {
+      button.hidden = true;
+    }
+  }
+  card.hidden = false;
 }
 async function initAgentsPage() {
   const el = $("agents-page");
@@ -9441,8 +9505,9 @@ const CAT_SELS = {
   network: ["#svc-page"],
 };
 var curCat = "all";
-const EXTENSION_TABS = ['nodes', 'mcp', 'skills'];
+const EXTENSION_TABS = BOOT.static || BOOT.readonly ? ['nodes', 'mcp', 'skills'] : ['nodes', 'local-models', 'files', 'mcp', 'skills'];
 let extensionTab = 'nodes', extensionNodesBusy = false, extensionLibraryRequest = null;
+let nasPath = '', nasFilesBusy = false, nasTrashMode = false, nasTrashPath = '', nasColumns = [];
 function setCat(c, save) {
   if(c === "tmux" || c === "goal") { prState().tab="tasks"; c="activity"; }
   if (c === "network") {
@@ -9527,6 +9592,8 @@ function loadExtensions() {
   if (!panel || !nav || !button) return;
   panel.hidden = false;
   button.hidden = false;
+  $('extensions-tab-local-models').hidden = !EXTENSION_TABS.includes('local-models');
+  $('extensions-tab-files').hidden = !EXTENSION_TABS.includes('files');
   if (!nav.dataset.bound) {
     nav.dataset.bound = '1';
     const select = tab => {
@@ -9541,7 +9608,8 @@ function loadExtensions() {
     nav.addEventListener('keydown', e => {
       if (!e.target.matches('[data-ext-tab]')) return;
       const i = EXTENSION_TABS.indexOf(extensionTab);
-      const next = {ArrowLeft: (i + 2) % 3, ArrowRight: (i + 1) % 3, Home: 0, End: 2}[e.key];
+      const count = EXTENSION_TABS.length;
+      const next = {ArrowLeft: (i + count - 1) % count, ArrowRight: (i + 1) % count, Home: 0, End: count - 1}[e.key];
       if (typeof next !== 'number') return;
       e.preventDefault();
       const tab = EXTENSION_TABS[next];
@@ -9552,7 +9620,8 @@ function loadExtensions() {
       button.disabled = true;
       try {
         if (BOOT.static) await loadStaticMachineSnapshot(true);
-        loadExtensions();
+        if (extensionTab === 'local-models') await loadLocalModels();
+        else loadExtensions();
       } finally { button.disabled = false; }
     });
   }
@@ -9565,7 +9634,182 @@ function loadExtensions() {
     $('extensions-view-' + tab).hidden = !selected;
   }
   if (extensionTab === 'nodes') loadExtensionNodes();
+  else if (extensionTab === 'local-models') loadLocalModels();
+  else if (extensionTab === 'files') { initNasFiles(); loadNasFiles(); }
   else loadExtensionLibrary(extensionTab);
+}
+
+let localModelsBusy = false;
+async function loadLocalModels() {
+  if (BOOT.static || BOOT.readonly || localModelsBusy) return;
+  const list = $('local-models-list'), status = $('local-models-status');
+  if (!list || !status) return;
+  localModelsBusy = true;
+  list.setAttribute('aria-busy', 'true');
+  status.textContent = t('a_loading');
+  try {
+    const response = await fetch('/api/extensions/local-models', withSessionOptions({
+      cache:'no-store', signal:AbortSignal.timeout(20000),
+    }));
+    if (response.status === 401) {
+      list.replaceChildren();
+      const session = await requestAuth('session').catch(() => null);
+      status.textContent = t(session?.available ? 'auth_required' : 'extensions_models_private');
+      if (session?.available) {
+        const login = document.createElement('button');
+        login.type = 'button';
+        login.className = 'btn';
+        login.textContent = t('btn_login');
+        login.onclick = async () => {
+          login.disabled = true;
+          try { await requestAuth('login'); }
+          catch (_) { status.textContent = t('auth_unavailable'); login.disabled = false; return; }
+          await loadLocalModels();
+        };
+        list.append(login);
+      }
+      return;
+    }
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (!data.ok || !Array.isArray(data.devices)) throw new Error();
+    const label = state => t('extensions_models_' + state);
+    const badge = state => `<span class="ext-state" data-state="${state === 'ready' ? 'running' : 'unknown'}">${escHtml(label(state))}</span>`;
+    const field = (key, value) => `<div><dt>${escHtml(label(key))}</dt><dd>${value}</dd></div>`;
+    const address = value => `<code>${escHtml(value)}</code>`;
+    const model = row => {
+      const context = Number.isInteger(row.context) && row.context > 0
+        ? row.context % 1024 === 0 ? `${row.context / 1024}K` : row.context.toLocaleString(LOCALE_TAG) : null;
+      return `<li><strong>${escHtml(row.name)}</strong><ul class="ext-model-facts">${[
+        typeof row.loaded === 'boolean' && t(row.loaded ? 'cx_loaded' : 'cx_downloaded'),
+        context && `${label('context')}: ${context}`,
+        typeof row.vision === 'boolean' && `${label('vision')}: ${label(row.vision ? 'enabled' : 'disabled')}`,
+      ].filter(Boolean).map(text => `<li>${escHtml(text)}</li>`).join('')}</ul></li>`;
+    };
+    list.innerHTML = data.devices.map(device => `<section class="ext-node"><div class="ext-node-head"><h3>${escHtml(device.name)}</h3>${badge(device.status)}</div>
+      ${device.services?.length ? device.services.map(service => `<div class="ext-model-service"><div class="ext-tool"><strong>${service.kind === 'ollama' ? 'Ollama' : 'OpenAI-compatible'}</strong>${badge(service.status)}</div>
+        ${service.status === 'ready' ? `<dl class="ext-model-endpoints">${field('api', address(service.api))}${service.web ? field('web', address(service.web)) : ''}</dl>
+          ${service.models.length ? `<ul class="ext-model-list">${service.models.map(model).join('')}</ul>` : `<p class="page-hint">${escHtml(label('no_models'))}</p>`}` : ''}</div>`).join('') : ''}</section>`).join('');
+    status.textContent = `${t('extensions_sampled', {time:new Date(data.sampledAt * 1000).toLocaleString(LOCALE_TAG)})} · ${label('loopback')}`;
+  } catch (_) {
+    list.replaceChildren();
+    status.textContent = t('extensions_unavailable');
+  } finally {
+    list.setAttribute('aria-busy', 'false');
+    localModelsBusy = false;
+  }
+}
+
+function nasPathUrl(path) { return (nasTrashMode ? '/api/nas/trash' : '/api/nas/files') + '?path=' + encodeURIComponent(path || '') + '&lang=' + encodeURIComponent(LANG); }
+function nasDownloadUrl(path) { return '/api/nas/download?path=' + encodeURIComponent(path) + (nasTrashMode ? '&trash=1' : ''); }
+function nasJoin(path, name) { return [path, name].filter(Boolean).join('/'); }
+function nasDate(seconds) { return seconds ? new Date(seconds * 1000).toLocaleString(LOCALE_TAG) : '—'; }
+function renderNasDisk(disk) {
+  const el = $('nas-disk'); if (!el || !disk) return;
+  el.hidden = false;
+  el.innerHTML = `<div><strong>${escHtml(t('nas_disk'))}</strong><span>${fmtBytes(disk.used)} / ${fmtBytes(disk.total)}</span></div><div class="nas-disk-track"><i style="width:${Math.min(100, Math.max(0, Number(disk.percent) || 0))}%"></i></div><small>${escHtml(t('nas_used'))} ${Number(disk.percent || 0).toLocaleString(LOCALE_TAG)}% · ${escHtml(t('nas_free'))} ${fmtBytes(disk.free)}</small>`;
+}
+function renderNasBreadcrumbs() {
+  const nav = $('nas-breadcrumbs'); if (!nav) return;
+  const current = nasTrashMode ? nasTrashPath : nasPath;
+  const parts = current ? current.split('/') : [];
+  const links = [['', nasTrashMode ? t('nas_trash_title') : t('nas_root')], ...parts.map((part, i) => [parts.slice(0, i + 1).join('/'), part])];
+  nav.innerHTML = links.map(([path, label], i) => `${i ? '<span aria-hidden="true">/</span>' : ''}<button type="button" data-nas-path="${escAttr(path)}"${i === links.length - 1 ? ' aria-current="page"' : ''}>${escHtml(label)}</button>`).join('');
+}
+function renderNasToolbar() {
+  $('nas-upload').hidden = nasTrashMode; $('nas-new-folder').hidden = nasTrashMode; $('nas-trash-view').hidden = nasTrashMode; $('nas-trash-back').hidden = !nasTrashMode; $('nas-empty-trash').hidden = !nasTrashMode;
+}
+function renderNasColumn(data, index) {
+  const columnPath = data.path || '';
+  const title = columnPath ? columnPath.split('/').pop() : (nasTrashMode ? t('nas_trash_title') : t('nas_root'));
+  const entries = data.entries || [];
+  const rows = entries.length ? entries.map(row => {
+    const path = nasJoin(columnPath, row.name), isDir = row.kind === 'directory', selected = nasColumns[index + 1]?.path === path;
+    const meta = isDir ? t('nas_folder') : `${t('nas_file')} · ${fmtBytes(row.size)}`;
+    const actions = isDir ? '' : `<a class="btn nas-file-action" href="${nasDownloadUrl(path)}" download title="${escAttr(t('nas_download'))}">${icon('download',13)}</a>`;
+    const controls = nasTrashMode ? actions : `${actions}<button type="button" class="btn nas-file-action" data-nas-rename="${escAttr(path)}" title="${escAttr(t('nas_rename'))}">${icon('edit',13)}</button><button type="button" class="btn nas-file-action danger" data-nas-trash="${escAttr(path)}" title="${escAttr(t('nas_delete'))}">${icon('trash',13)}</button>`;
+    return `<article class="nas-file-row${selected ? ' is-selected' : ''}" data-nas-entry="${escAttr(path)}"><button type="button" class="nas-file-main"${isDir ? ` data-nas-open="${escAttr(path)}"` : ''}><span class="nas-file-icon">${icon(isDir ? 'folder' : 'file', 17)}</span><span class="nas-file-name"><strong>${escHtml(row.name)}</strong><small>${escHtml(meta)} · ${escHtml(nasDate(row.modified))}</small></span></button><div class="nas-file-actions">${controls}</div></article>`;
+  }).join('') : `<p class="nas-column-empty">${escHtml(t(nasTrashMode ? 'nas_trash_empty' : 'nas_empty'))}</p>`;
+  return `<section class="nas-column" data-nas-column="${index}" aria-label="${escAttr(title)}"><h3 class="nas-column-title">${icon('folder',14)} <span>${escHtml(title)}</span></h3><div class="nas-column-list">${rows}</div></section>`;
+}
+function renderNasFiles() {
+  const list = $('nas-files-list'); if (!list) return;
+  const current = nasColumns[nasColumns.length - 1];
+  if (current?.disk) renderNasDisk(current.disk);
+  renderNasBreadcrumbs(); renderNasToolbar();
+  list.innerHTML = nasColumns.length ? nasColumns.map(renderNasColumn).join('') : `<p class="gempty">${escHtml(t('nas_unavailable'))}</p>`;
+}
+async function fetchNasData(path) {
+  const response = await fetch(nasPathUrl(path), withSessionOptions({cache:'no-store', signal:AbortSignal.timeout(20000)}));
+  if (response.status === 401) { const error = new Error('auth'); error.status = 401; throw error; }
+  const data = await response.json(); if (!response.ok || !data.ok) throw new Error('nas');
+  return data;
+}
+async function loadNasFiles(path = (nasTrashMode ? nasTrashPath : nasPath)) {
+  if (nasFilesBusy) return;
+  const list = $('nas-files-list'), status = $('nas-files-status'); if (!list || !status) return;
+  nasFilesBusy = true; list.setAttribute('aria-busy', 'true'); status.textContent = t('nas_loading');
+  const note = $('nas-files-note'); if (note) note.textContent = t(nasTrashMode ? 'nas_trash_title' : 'nas_hidden_note');
+  if (nasTrashMode) nasTrashPath = path || ''; else nasPath = path || '';
+  try {
+    const parts = path ? path.split('/') : [], columns = [];
+    for (let i = 0; i <= parts.length; i++) {
+      const data = await fetchNasData(parts.slice(0, i).join('/'));
+      columns.push(data); nasColumns = columns.slice(); renderNasFiles();
+    }
+    status.textContent = `${t('extensions_sampled', {time:nasDate(columns.at(-1).sampledAt)})} · ${t('nas_files_hint')}`;
+  } catch (error) {
+    nasColumns = [];
+    if (error.status === 401) { status.textContent = t('auth_required'); list.innerHTML = authReadNotice(); list.querySelector('[data-auth-open]')?.addEventListener('click', () => requestAuth('login')); }
+    else { list.innerHTML = `<p class="gempty">${escHtml(t('nas_unavailable'))}</p>`; status.textContent = ''; }
+  } finally { list.setAttribute('aria-busy', 'false'); nasFilesBusy = false; }
+}
+async function loadNasTrash(path = '') { nasTrashMode = true; nasTrashPath = path; await loadNasFiles(path); }
+function leaveNasTrash() { nasTrashMode = false; nasTrashPath = ''; loadNasFiles(nasPath); }
+async function emptyNasTrash() {
+  if (!await uiConfirm(t('nas_empty_trash_confirm'))) return;
+  try { await nasAction({action:'empty_trash', confirm:true}); await loadNasFiles(''); uiNotice(t('nas_trash_emptied')); }
+  catch (error) { uiNotice(nasErrorMessage(error)); }
+}
+function nasErrorMessage(error) {
+  const code = error?.code || error?.message || '';
+  const key = `nas_error_${code}`;
+  return t(key) !== key ? t(key) : t('nas_action_failed');
+}
+async function nasAction(body) {
+  const r = await apiPost('/api/nas/files/action', body), data = await r.json().catch(() => ({}));
+  if (!r.ok || !data.ok) { const error = new Error(data.code || 'unknown'); error.code = data.code || 'unknown'; error.status = r.status; throw error; }
+  return data;
+}
+async function nasPrompt(label) { return await uiPrompt(label); }
+async function nasUpload() {
+  const input = document.createElement('input'); input.type = 'file'; input.multiple = true;
+  input.onchange = async () => {
+    let uploaded = true;
+    for (const file of input.files || []) {
+      $('nas-files-status').textContent = t('nas_uploading');
+      const url = '/api/nas/upload?path=' + encodeURIComponent(nasPath) + '&name=' + encodeURIComponent(file.name);
+      try {
+        const response = await fetch(url, withSessionOptions({method:'PUT', headers:{'Content-Type':'application/octet-stream'}, body:file}));
+        if (!response.ok) { uploaded = false; break; }
+      } catch (_) { uploaded = false; break; }
+    }
+    await loadNasFiles();
+    uiNotice(t(uploaded ? 'nas_uploaded' : 'nas_action_failed'));
+  };
+  input.click();
+}
+function initNasFiles() {
+  const panel = $('extensions-view-files'); if (!panel || panel.dataset.bound) return;
+  panel.dataset.bound = '1'; $('nas-refresh')?.addEventListener('click', () => loadNasFiles()); $('nas-upload')?.addEventListener('click', nasUpload); $('nas-trash-view')?.addEventListener('click', () => loadNasTrash()); $('nas-trash-back')?.addEventListener('click', leaveNasTrash); $('nas-empty-trash')?.addEventListener('click', emptyNasTrash);
+  $('nas-new-folder')?.addEventListener('click', async () => { const name = await nasPrompt(t('nas_prompt_folder')); if (!name) return; try { await nasAction({action:'mkdir', path:nasPath, name}); await loadNasFiles(); } catch (error) { uiNotice(nasErrorMessage(error)); } });
+  panel.addEventListener('click', async event => {
+    const open = event.target.closest('[data-nas-open]'); if (open) { loadNasFiles(open.dataset.nasOpen); return; }
+    const crumb = event.target.closest('[data-nas-path]'); if (crumb) { loadNasFiles(crumb.dataset.nasPath); return; }
+    if (nasTrashMode) return;
+    const rename = event.target.closest('[data-nas-rename]'); if (rename) { const name = await nasPrompt(t('nas_prompt_rename')); if (!name) return; try { await nasAction({action:'rename', path:rename.dataset.nasRename, name}); await loadNasFiles(); } catch (error) { uiNotice(nasErrorMessage(error)); } return; }
+    const trash = event.target.closest('[data-nas-trash]'); if (trash) { const name = trash.dataset.nasTrash.split('/').pop(); if (!await uiConfirm(t('nas_confirm_delete', {name}))) return; try { await nasAction({action:'trash', path:trash.dataset.nasTrash, confirm:true}); await loadNasFiles(); } catch (error) { uiNotice(nasErrorMessage(error)); } }
+  });
 }
 
 let extensionSkillAgent = 'all';
@@ -9909,6 +10153,7 @@ initLogAgentPicker();   // 延后到这里: escHtml 等 const 已初始化(避�
 initLanguageMenu();
 bindRepoShareDialog();
 initLoginButton();
+initMagpieConnectionCard();
 initMagpieUpdate();
 setupMagpieLinks();
 renderMonthCalendar();
