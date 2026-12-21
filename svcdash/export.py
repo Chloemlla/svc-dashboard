@@ -19,7 +19,7 @@ from svcdash.tools import tools_conf
 from svcdash.extensions import public_inventory
 from svcdash import extension_snapshot
 from svcdash.pve import sanitize_pve_vms_for_public, sanitize_pve_vm_detail_for_public
-from svcdash import pve
+from svcdash import pve, machines
 
 from svcdash.privacy import (
     sanitize_services_for_public,
@@ -275,44 +275,45 @@ def _collect_pve_snapshot(now):
     return clean_vms, clean_details
 
 
-def _machine_chart_history(limit=48):
-    """Capture a contiguous run of real one-second samples for public replay."""
+def _machine_chart_history(limit=32):
+    """Record a short, real one-second burst during the existing publish job.
+
+    Keep the last complete recording on failure; never join samples separated by
+    a half-hour publish interval or fill gaps with invented points.
+    """
     state_dir = os.environ.get(
         "SVC_DASHBOARD_STATIC_STATE",
         os.path.expanduser("~/.cache/svc-dashboard-static"),
     )
     state_path = os.path.join(state_dir, "chart.json")
-    history = []
+    previous = []
     try:
         with open(state_path, encoding="utf-8") as fp:
-            history = json.load(fp)
-        if not isinstance(history, list):
-            history = []
+            previous = json.load(fp)
+        if not isinstance(previous, list):
+            previous = []
     except (OSError, ValueError):
         pass
 
-    # Append one real sample. The previous publish already holds the series;
-    # sleeping through `limit` seconds pinned this oneshot for most of a minute.
-    sample = None
-    for attempt in range(2):
-        try:
-            sample = sysinfo.sys_chart_info()
-        except Exception:
-            sample = None
-        if sample and sample.get("cpu_usage") is not None:
-            break
-        if attempt == 0:
+    history = []
+    # The first reading establishes the CPU counter baseline. Each subsequent
+    # point is a measured delta, not a duplicate or interpolated value.
+    try:
+        sysinfo.sys_chart_info()
+        for _ in range(limit):
             time.sleep(1)
-    if sample and sample.get("cpu_usage") is not None:
-        mem = sample.get("mem") or {}
-        history.append({
-            "t": int(time.time() * 1000), "load": (sample.get("loadavg") or [None])[0],
-            "cpu": sample["cpu_usage"], "mem": mem.get("percent"),
-            "swap": mem.get("swap_percent"),
-        })
-    history = [row for row in history if isinstance(row, dict)][-limit:]
+            sample = sysinfo.sys_chart_info()
+            if not sample or sample.get("cpu_usage") is None:
+                return previous
+            mem = sample.get("mem") or {}
+            history.append({
+                "t": int(time.time() * 1000), "load": (sample.get("loadavg") or [None])[0],
+                "cpu": sample["cpu_usage"], "mem": mem.get("percent"),
+                "swap": mem.get("swap_percent"),
+            })
+    except Exception:
+        return previous
 
-    # Write back
     try:
         os.makedirs(state_dir, exist_ok=True)
         tmp = state_path + ".tmp"
@@ -322,6 +323,11 @@ def _machine_chart_history(limit=48):
     except OSError:
         pass
     return history
+
+
+def _remote_chart_history(limit=32):
+    """Record a 1-second burst on grok-bot matching PVE's 32-point window."""
+    return machines.collect_remote_chart(limit=limit)
 
 
 def _read_previous_json(dest_dir, filename, previous_data_dir=None):
@@ -364,8 +370,12 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
         native_magpie_job = None if reused_magpie else _start_native_magpie_process()
     except Exception:
         native_magpie_job = None
+    from svcdash import home_magpie
+    home_usage_job = _start_bounded_call(home_magpie.collect)
     masking_job = _start_bounded_call(__import__('svcdash.masking_snapshot', fromlist=['collect']).collect)
     extension_job = _start_bounded_call(extension_snapshot.collect)
+    chart_job = _start_bounded_call(_machine_chart_history)
+    remote_chart_job = _start_bounded_call(_remote_chart_history)
     try:
         sysdata = sysinfo.sys_info()
     except Exception:
@@ -377,9 +387,32 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     if sysdata is None and raw_services is None:
         raise RuntimeError("system and services collection both failed; cannot export")
     _snapshot_progress("system and service collection")
+    previous_machine = _read_previous_json(dest_dir, "machine.json", previous_data_dir)
+    machines_data = machines.collect(sysdata, system_supplied=True, refresh_remote=True)
+    from svcdash import grok_wake
+    if (grok_wake.is_configured() and
+            any(m.get('id') == 'grok-bot' and m.get('status') != 'online'
+                for m in machines_data.get('machines', []))):
+        _snapshot_progress("waking grok-bot via configured webhook")
+        wake_code, wake_res = grok_wake.trigger(reason='snapshot')
+        if wake_code == 200:
+            if wake_res.get('woke'):
+                time.sleep(10)
+            machines_data = machines.collect(sysdata, system_supplied=True, refresh_remote=True)
+    old_cards = [m for page in ((previous_machine or {}).get("pages") or {}).values()
+                 for m in (((page or {}).get("machinesData") or {}).get("machines") or [])
+                 if isinstance(m, dict) and m.get("id") == "grok-bot"]
+    current_cards = machines_data.get("machines", []) if isinstance(machines_data, dict) else []
+    if old_cards:
+        current = next((m for m in current_cards if isinstance(m, dict) and m.get("id") == "grok-bot"), None)
+        if current and current.get("status") == "unknown":
+            machines_data = dict(machines_data)
+            machines_data["machines"] = [
+                dict(old_cards[0], status="unknown") if m is current else m
+                for m in current_cards
+            ]
     if sysdata is None:
         sysdata = {"cpu_usage": None}
-    chart_job = _start_bounded_call(_machine_chart_history)
     try:
         g_list = goals.scan_goals()
         g_completed = goals.parse_completed_goals(limit=60)
@@ -510,6 +543,10 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     native_trace = (native_magpie or {}).get("trace")
     from .magpie_update import status as magpie_update_status
     update_status = magpie_update_status()
+    try:
+        home_magpie_today = _wait_bounded_call(home_usage_job, 1)
+    except Exception:
+        home_magpie_today = {"ok": False}
     machine_pages = {}
     repo_identity_markers = _local_git_identity_markers()
     for lang in LANG_KEYS:
@@ -586,6 +623,8 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
         machine_pages[lang] = {
             "apiData": api_data,
             "sysData": clean_sysdata,
+            "machinesData": machines.public_data(machines_data),
+            "homeMagpieToday": home_magpie_today,
             "goalsData": public_goals,
             "reposData": _mask_local_identities(
                 deep_sanitize(repos_data, mask_ips=True, mask_paths=True),
@@ -619,11 +658,23 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     if len(chart_data or []) < 8 and len(previous_chart) > len(chart_data or []):
         _snapshot_progress("short chart recording; keeping the previous window")
         chart_data = previous_chart
+    try:
+        grok_chart_data = _wait_bounded_call(remote_chart_job, max(0, 75 - (time.monotonic() - collection_started)))
+    except Exception as exc:
+        _snapshot_progress(f"remote chart collection failed ({type(exc).__name__}); using previous recording")
+        grok_chart_data = (previous_machine or {}).get("grokChartData") or machines_data.get('grokChartData', [])
+    previous_grok_chart = (previous_machine or {}).get("grokChartData") or []
+    if len(grok_chart_data or []) < 8 and len(previous_grok_chart) > len(grok_chart_data or []):
+        grok_chart_data = previous_grok_chart
+    if not grok_chart_data:
+        grok_chart_data = machines_data.get('grokChartData', [])
     machine_json = {
         "ok": True,
         "generated_at": int(now),
         "pages": machine_pages,
         "chartData": chart_data,
+        "grokChartData": grok_chart_data,
+        "pveChartData": machines_data.get('pveChartData', []),
     }
     if page_summary is not None and source_cache_saved_at is not None:
         machine_json["source_cache_saved_at"] = source_cache_saved_at
@@ -649,6 +700,18 @@ def export_machine_snapshot(dest_dir, previous_data_dir=None):
     if len(gzip.compress(machine_bytes)) >= _MACHINE_JSON_LIMIT:
         raise RuntimeError("machine.json exceeds 1.5 MB compressed size budget")
     os.makedirs(dest_dir, exist_ok=True)
+    try:
+        from svcdash.console_desktop import blurred_preview
+        preview_bytes = blurred_preview()
+        if preview_bytes:
+            preview_path = os.path.join(dest_dir, "tailremote-preview.jpg")
+            preview_tmp = preview_path + ".tmp"
+            with open(preview_tmp, "wb") as fp:
+                fp.write(preview_bytes)
+            os.replace(preview_tmp, preview_path)
+            _snapshot_progress("blurred TailRemote preview captured")
+    except Exception:
+        _snapshot_progress("TailRemote preview unavailable; previous published preview may be retained")
     machine_path = os.path.join(dest_dir, "machine.json")
     tmp = machine_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fp:

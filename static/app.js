@@ -227,6 +227,241 @@ function initMagpieUpdate() {
   pollMagpieUpdate();
 }
 
+const grokWakeUI = { busy: false, pollTimer: null, pollCount: 0 };
+function currentGrokWakeState() {
+  return (machinesCache.data && typeof machinesCache.data.grokWake === 'object') ? machinesCache.data.grokWake : null;
+}
+function formatGrokCachedTime(ts) {
+  if (!ts || !Number.isFinite(ts)) return '';
+  return new Date(ts * 1000).toLocaleString(LOCALE_TAG, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+function syncGrokWakeDialog(statusMsg = '', tone = '') {
+  const state = currentGrokWakeState() || { configured: false, hasSecret: false };
+  const stateEl = $('grok-wake-config-state');
+  if (stateEl) {
+    stateEl.dataset.configured = state.configured ? '1' : '0';
+    stateEl.textContent = t(state.configured ? 'grok_wake_configured' : 'grok_wake_unconfigured');
+  }
+  const clearBtn = $('grok-wake-clear');
+  if (clearBtn) clearBtn.hidden = !state.configured;
+  const trigBtn = $('grok-wake-trigger');
+  if (trigBtn) trigBtn.disabled = grokWakeUI.busy || !state.configured;
+  const saveBtn = $('grok-wake-save');
+  if (saveBtn) saveBtn.disabled = grokWakeUI.busy;
+  if (statusMsg !== null) {
+    const statusEl = $('grok-wake-status');
+    if (statusEl) {
+      statusEl.textContent = statusMsg;
+      if (tone) statusEl.dataset.tone = tone;
+      else delete statusEl.dataset.tone;
+    }
+  }
+}
+function openGrokWakeDialog(statusMsg = '', tone = '') {
+  if (BOOT.static) return;
+  const dialog = $('grok-wake-dialog');
+  if (!dialog) return;
+  const urlInput = $('grok-wake-url');
+  const secInput = $('grok-wake-secret');
+  if (urlInput) urlInput.value = '';
+  if (secInput) secInput.value = '';
+  syncGrokWakeDialog(statusMsg, tone);
+  if (!dialog.open) dialog.showModal();
+  if (!currentGrokWakeState()?.configured && urlInput) urlInput.focus();
+}
+function stopGrokWakePolling() {
+  clearTimeout(grokWakeUI.pollTimer);
+  grokWakeUI.pollTimer = null;
+  grokWakeUI.pollCount = 0;
+}
+function refreshAfterGrokWakeOnline() {
+  if (typeof refreshHomeUsage === 'function') refreshHomeUsage(true);
+  if (typeof refreshMagpieUsage === 'function') refreshMagpieUsage(true);
+  if (curCat === 'agent' && typeof refreshAgentsPage === 'function') refreshAgentsPage();
+  if (curCat === 'usage' && typeof ensureNativeMagpie === 'function') ensureNativeMagpie('usage', true);
+}
+async function pollGrokWakeOnline() {
+  stopGrokWakePolling();
+  const maxAttempts = 8;
+  const tick = async () => {
+    grokWakeUI.pollCount += 1;
+    try {
+      const r = await fetch('/api/machines?refresh=1', withSessionOptions({ cache: 'no-store', signal: AbortSignal.timeout(10000) }));
+      if (r.ok) {
+        const data = await r.json();
+        machinesCache.data = data;
+        machinesCache.at = Date.now();
+        renderMachines(data);
+        if (typeof syncStaticChartReplay === 'function') syncStaticChartReplay();
+        if (typeof drawChart === 'function') drawChart();
+        const grok = Array.isArray(data.machines) ? data.machines.find(m => m && m.id === 'grok-bot') : null;
+        if (grok && grok.status === 'online') {
+          stopGrokWakePolling();
+          syncGrokWakeDialog(t('grok_wake_online'), 'ok');
+          uiNotice(t('grok_wake_online'));
+          refreshAfterGrokWakeOnline();
+          return;
+        }
+      }
+    } catch (_) {}
+    if (grokWakeUI.pollCount >= maxAttempts) {
+      stopGrokWakePolling();
+      syncGrokWakeDialog(t('grok_wake_timeout'), '');
+      uiNotice(t('grok_wake_timeout'));
+      return;
+    }
+    grokWakeUI.pollTimer = setTimeout(tick, 3000);
+  };
+  grokWakeUI.pollTimer = setTimeout(tick, 3000);
+}
+async function triggerGrokWake(triggerBtn) {
+  if (BOOT.static || grokWakeUI.busy) return;
+  if (!currentGrokWakeState()?.configured) {
+    openGrokWakeDialog();
+    return;
+  }
+  grokWakeUI.busy = true;
+  if (triggerBtn) triggerBtn.disabled = true;
+  syncGrokWakeDialog(t('grok_wake_checking'), '');
+  uiNotice(t('grok_wake_checking'));
+  try {
+    const r = await apiPost('/api/machines/grok-wake', { reason: 'dashboard' });
+    const data = await r.json().catch(() => ({}));
+    if (r.status === 401) {
+      syncGrokWakeDialog(t('auth_required'), 'err');
+      return;
+    }
+    if (r.status === 429) {
+      const msg = t('grok_wake_cooldown', { s: Math.max(1, Math.ceil(data.retryAfter || 15)) });
+      syncGrokWakeDialog(msg, 'err');
+      uiNotice(msg);
+      return;
+    }
+    if (r.status === 503 && data.code === 'probe_unavailable') {
+      const msg = t('grok_wake_probe_unavailable');
+      syncGrokWakeDialog(msg, 'err');
+      uiNotice(msg);
+      return;
+    }
+    if (r.status === 400 && data.code === 'not_configured') {
+      openGrokWakeDialog(t('grok_wake_unconfigured'), '');
+      return;
+    }
+    if (!r.ok || !data.ok) {
+      const msg = data.msg || t('grok_wake_failed');
+      syncGrokWakeDialog(msg, 'err');
+      uiNotice(msg);
+      return;
+    }
+    if (machinesCache.data && data.status) {
+      machinesCache.data.grokWake = data.status;
+      renderMachines(machinesCache.data);
+    }
+    if (data.alreadyOnline) {
+      const msg = typeof data.latencyMs === 'number'
+        ? t('grok_wake_already_online_ms', { ms: data.latencyMs })
+        : t('grok_wake_already_online');
+      syncGrokWakeDialog(msg, 'ok');
+      uiNotice(msg);
+      const grokCard = Array.isArray(machinesCache.data?.machines)
+        ? machinesCache.data.machines.find(m => m && m.id === 'grok-bot')
+        : null;
+      if (!grokCard || grokCard.status !== 'online') {
+        fetch('/api/machines?refresh=1', withSessionOptions({ cache: 'no-store', signal: AbortSignal.timeout(10000) }))
+          .then(resp => resp.ok ? resp.json() : null)
+          .then(fresh => {
+            if (!fresh) return;
+            machinesCache.data = fresh;
+            machinesCache.at = Date.now();
+            renderMachines(fresh);
+            refreshAfterGrokWakeOnline();
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+    syncGrokWakeDialog(t('grok_wake_sent'), 'ok');
+    uiNotice(t('grok_wake_sent'));
+    pollGrokWakeOnline();
+  } catch (_) {
+    syncGrokWakeDialog(t('grok_wake_failed'), 'err');
+    uiNotice(t('grok_wake_failed'));
+  } finally {
+    grokWakeUI.busy = false;
+    if (triggerBtn) triggerBtn.disabled = false;
+    syncGrokWakeDialog(null);
+  }
+}
+function handleGrokWakeAction(action, btn) {
+  if (BOOT.static) return;
+  if (action === 'config') openGrokWakeDialog();
+  else triggerGrokWake(btn);
+}
+function initGrokWake() {
+  if (BOOT.static) return;
+  const dialog = $('grok-wake-dialog');
+  if (!dialog) return;
+  $('grok-wake-close')?.addEventListener('click', () => dialog.close());
+  $('grok-wake-trigger')?.addEventListener('click', e => triggerGrokWake(e.currentTarget));
+  $('grok-wake-clear')?.addEventListener('click', async () => {
+    if (grokWakeUI.busy) return;
+    grokWakeUI.busy = true;
+    syncGrokWakeDialog('', '');
+    try {
+      const r = await apiPost('/api/machines/grok-wake/config', { clear: true });
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 401) { syncGrokWakeDialog(t('auth_required'), 'err'); return; }
+      if (!r.ok || !data.ok) { syncGrokWakeDialog(data.msg || t('grok_wake_failed'), 'err'); return; }
+      if (machinesCache.data && data.status) {
+        machinesCache.data.grokWake = data.status;
+        renderMachines(machinesCache.data);
+      }
+      syncGrokWakeDialog(t('grok_wake_cleared'), 'ok');
+    } catch (_) {
+      syncGrokWakeDialog(t('grok_wake_failed'), 'err');
+    } finally {
+      grokWakeUI.busy = false;
+      syncGrokWakeDialog(null);
+    }
+  });
+  $('grok-wake-form')?.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (grokWakeUI.busy) return;
+    const url = ($('grok-wake-url')?.value || '').trim();
+    const secret = ($('grok-wake-secret')?.value || '').trim();
+    if (!url) {
+      syncGrokWakeDialog(t('grok_wake_url_invalid'), 'err');
+      $('grok-wake-url')?.focus();
+      return;
+    }
+    grokWakeUI.busy = true;
+    syncGrokWakeDialog('', '');
+    try {
+      const r = await apiPost('/api/machines/grok-wake/config', { url, secret, keepSecret: !secret });
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 401) { syncGrokWakeDialog(t('auth_required'), 'err'); return; }
+      if (!r.ok || !data.ok) {
+        const badUrl = ['invalid_url', 'https_required', 'private_host_blocked'].includes(data.code);
+        const msg = badUrl ? t('grok_wake_url_invalid') : (data.msg || t('grok_wake_failed'));
+        syncGrokWakeDialog(msg, 'err');
+        return;
+      }
+      if (machinesCache.data && data.status) {
+        machinesCache.data.grokWake = data.status;
+        renderMachines(machinesCache.data);
+      }
+      if ($('grok-wake-url')) $('grok-wake-url').value = '';
+      if ($('grok-wake-secret')) $('grok-wake-secret').value = '';
+      syncGrokWakeDialog(t('grok_wake_saved'), 'ok');
+    } catch (_) {
+      syncGrokWakeDialog(t('grok_wake_failed'), 'err');
+    } finally {
+      grokWakeUI.busy = false;
+      syncGrokWakeDialog(null);
+    }
+  });
+}
+
 function sharedSnapshotUrl(kind) {
   const configured = BOOT[kind + 'SnapshotUrl'];
   if (configured) return configured;
@@ -251,6 +486,7 @@ async function loadStaticMachineSnapshot(force = false) {
   Object.assign(BOOT, page);
   if (BOOT.static) renderMagpieUpdateOffer(page.magpieUpdate);
   BOOT.chartData = Array.isArray(value.chartData) ? value.chartData : [];
+  BOOT.grokChartData = Array.isArray(value.grokChartData) ? value.grokChartData : [];
   BOOT.extensionCatalog = value.extensionCatalog && typeof value.extensionCatalog === 'object' ? value.extensionCatalog : null;
   BOOT.generatedAt = Number(value.generated_at) || 0;
   if (BOOT.static) renderMagpieUpdateOffer(page.magpieUpdate);
@@ -276,8 +512,7 @@ function magpieSnapshotFreshnessText(envelope = staticMagpieEnvelope) {
   const cached = date(Number(envelope.source_cache_saved_at));
   if (!generated) return '';
   const unknown = t('mp_snapshot_cache_unknown');
-  const cachedLabel = cached || (unknown === 'mp_snapshot_cache_unknown'
-    ? ({zh:'未知', en:'unknown', ja:'不明'}[LANG] || 'unknown') : unknown);
+  const cachedLabel = cached || (unknown === 'mp_snapshot_cache_unknown' ? t('machine_unknown') : unknown);
   const label = t('mp_snapshot_freshness', {generated, cached: cachedLabel});
   if (label !== 'mp_snapshot_freshness') return label;
   // A running private server may still have an older translation table in memory.
@@ -338,12 +573,12 @@ const getMagpieUrl = () => {
                (typeof TS_HOST !== "undefined" && location.hostname === TS_HOST) ||
                location.hostname.startsWith("100.");
   if (isTs) {
-    return "https://debian.tailb4776a.ts.net:8443/";
+    return "https://pve.tailb4776a.ts.net:8446/";
   }
   if (location.hostname === "127.0.0.1" || location.hostname === "localhost") {
     return "http://127.0.0.1:3426/";
   }
-  return "https://debian.tailb4776a.ts.net:8443/";
+  return "https://pve.tailb4776a.ts.net:8446/";
 };
 const T = BOOT.t;
 const t = (k, p) => { let s = T[k] ?? k; if (p !== undefined) { for (const [a, b] of Object.entries(p)) s = s.split("{" + a + "}").join(b); } return s; };
@@ -403,7 +638,7 @@ function initLanguageMenu() {
     if (e.key === "Escape" && !menu.hidden) { setOpen(false); trigger.focus(); }
   });
 }
-let authState = { authenticated: false, available: false };
+let authState = { authenticated: !BOOT.static, available: !BOOT.static };
 let authBusy = false;
 let authSessionRequest = null;
 
@@ -412,8 +647,8 @@ function updateAuthState(state) {
   authState = state;
   const btn = $("h-login-btn");
   if (!btn) return;
-  const label = t(state.authenticated ? "auth_console" : "btn_login");
-  btn.classList.toggle("is-logged", state.authenticated);
+  const label = t("auth_console");
+  btn.classList.add("is-logged");
   btn.setAttribute("aria-label", label);
   btn.querySelector("span").textContent = label;
 }
@@ -425,68 +660,40 @@ function enterConsole() {
   location.assign('/console?lang=' + encodeURIComponent(LANG) + target);
 }
 async function requestAuth(action) {
-  if (action === "session" && authSessionRequest) return authSessionRequest;
-  const request = (async () => {
-    const response = await fetch("/api/auth/" + action, withSessionOptions({ cache: "no-store",
-      ...(action === "session" ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }) }));
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.code || "auth_unavailable");
-    updateAuthState(data);
-    return data;
-  })();
-  if (action !== "session") return request;
-  authSessionRequest = request;
-  try { return await request; }
-  finally { authSessionRequest = null; }
+  const state = { authenticated: !BOOT.static, available: !BOOT.static };
+  updateAuthState(state);
+  return state;
 }
 async function loginToConsole() {
-  if (BOOT.static || authBusy) return;
-  const btn = $("h-login-btn");
-  if (!btn) return;
-  authBusy = btn.disabled = true;
-  try {
-    await requestAuth("login");
-    enterConsole();
-  } catch (_) {
-    uiNotice(t("auth_unavailable"));
-  } finally { authBusy = btn.disabled = false; }
+  if (BOOT.static) return;
+  enterConsole();
 }
 function initLoginButton() {
   const btn = $("h-login-btn");
   if (BOOT.static || !btn) return;
-  try {
-    sessionStorage.removeItem("svcTok");
-    localStorage.removeItem("svc-snap1:tmux");
-  } catch (_) {}
-  btn.addEventListener("click", loginToConsole);
+  updateAuthState({ authenticated: true, available: true });
+  btn.addEventListener("click", enterConsole);
   document.addEventListener("click", e => {
-    if (e.target.closest("[data-auth-open]")) loginToConsole();
+    if (e.target.closest("[data-auth-open]")) enterConsole();
   });
   const url = new URL(location.href);
   if (url.searchParams.get("login") === "1") {
     url.searchParams.delete("login");
     history.replaceState(null, "", url);
   }
-  requestAuth("session").then(() => { if (curCat === 'agent' && curAgentTab === 'groups') ensureNativeMagpie('groups'); }).catch(() => {});
 }
 function authReadNotice() {
-  return `<div class="gempty">${escHtml(t("auth_required"))} <button class="btn" type="button" data-auth-open>${escHtml(t("btn_login"))}</button></div>`;
+  return `<div class="gempty">${escHtml(t("auth_unavailable"))}</div>`;
 }
 async function showLoginRequired() {
-  if (!BOOT.static) uiNotice(t("auth_required"));
+  if (!BOOT.static) uiNotice(t("auth_unavailable"));
 }
 
 async function apiPost(url, body) {
   if (BOOT.static || BOOT.readonly) return Response.json({ ok: false, msg: t("auth_unavailable") }, { status: 403 });
   const path = url + (url.includes("?") ? "&" : "?") + "lang=" + encodeURIComponent(LANG);
-  const r = await fetch(path, withSessionOptions({ method: "POST", cache: "no-store",
+  return fetch(path, withSessionOptions({ method: "POST", cache: "no-store",
     headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
-  // Do not replay an operator action after login. The operator confirms it again.
-  if (r.status === 401 || (r.status === 403 && !authState.available)) {
-    const { code } = await r.clone().json().catch(() => ({}));
-    if (code === "login_required" || code === "origin_rejected") await showLoginRequired();
-  }
-  return r;
 }
 // --- 内联 SVG 图标(与 Python 端 ICONS 同一份 path 表, stroke=currentColor) ---
 const ICONS = BOOT.icons;
@@ -510,7 +717,56 @@ const CI = { detailTab: "body", state: "OPEN", label: "", sort: "updated", selec
 let filter = "user"; // 默认只显示用户服务, 隐藏系统服务
 let services = [];
 const svcView = { tab: "svc", query: "", sort: "port", systemLogTimer: null, systemLogBusy: false };
+let nativeMagpieSource = (() => { try { return localStorage.getItem('svc-magpie-source') || 'all'; } catch { return 'all'; } })();
+if (!['all', 'pve', 'grok-bot'].includes(nativeMagpieSource)) nativeMagpieSource = 'all';
 const nativeMagpieViews = {};
+const nativeMagpieExtra = {};
+const allNativeMagpieViews = () => [...Object.values(nativeMagpieViews), ...Object.values(nativeMagpieExtra)];
+const magpieSourceLabel = source => source === 'pve' ? 'PVE' : source === 'grok-bot' ? 'grok-bot' : t('mp_source_all');
+function syncMagpieSourceSwitchers() {
+  document.querySelectorAll('.magpie-source-switch').forEach(sw => {
+    sw.hidden = !!BOOT.static;
+    sw.querySelectorAll('[data-magpie-source]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.magpieSource === nativeMagpieSource));
+    });
+  });
+}
+function setMagpieSource(next) {
+  if (!['all', 'pve', 'grok-bot'].includes(next) || next === nativeMagpieSource) return;
+  nativeMagpieSource = next;
+  try { localStorage.setItem('svc-magpie-source', nativeMagpieSource); } catch {}
+  syncMagpieSourceSwitchers();
+  allNativeMagpieViews().forEach(item => {
+    item.magpieDispose?.();
+    item.magpieReady = null;
+    item.magpieSource = null;
+    item.hidden = true;
+    const banner = item.parentNode?.querySelector('#' + item.id + '-source');
+    if (banner) banner.hidden = true;
+  });
+  if (!BOOT.static) refreshMagpieProviders(true);
+  if (curCat === 'agent') {
+    if (curAgentTab === 'groups') ensureNativeMagpie('groups').catch(() => {});
+    else if (curAgentTab === 'routing') ensureNativeMagpie('routing').catch(() => {});
+  }
+  if (curCat === 'usage') refreshUsagePage(true).catch(() => {});
+  refreshHomeUsage(true).catch(() => {});
+  $('hp-live-routing-view')?.refreshMagpieHomeRoutes?.();
+}
+function initMagpieSourceSelectors() {
+  syncMagpieSourceSwitchers();
+  document.querySelectorAll('.magpie-source-switch').forEach(sw => {
+    if (sw.dataset.bound) return;
+    sw.dataset.bound = '1';
+    sw.addEventListener('click', e => {
+      const btn = e.target.closest('[data-magpie-source]');
+      if (!btn) return;
+      setMagpieSource(btn.dataset.magpieSource);
+    });
+  });
+}
+initMagpieSourceSelectors();
+
 window.addEventListener('svc-magpie-snapshot-updated', event => {
   if (!BOOT.static) return;
   const {kind,value} = event.detail || {};
@@ -773,19 +1029,28 @@ function renderSys(s) {
   };
   const mem = s.mem || {}, disk = s.disk || {};
   const SYS_ICONS = { load: "load", cpu: "cpu", mem: "mem", disk: "disk", up: "clock" };
-  const zone = p => p > 90 ? " bad" : p >= 75 ? " warn" : "";
+  const zoneFor = (k, p) => {
+    if (!Number.isFinite(p)) return "";
+    if (k === "cpu") return p >= 80 ? " bad" : p >= 50 ? " warn" : " low";
+    if (k === "disk") return p >= 88 ? " bad" : p >= 75 ? " warn" : " low";
+    return p >= 85 ? " bad" : p >= 70 ? " warn" : " low";
+  };
+  const load1 = Array.isArray(s.loadavg) && Number.isFinite(Number(s.loadavg[0])) ? Number(s.loadavg[0]) : NaN;
+  const coresN = Number(s.cpu_count) > 0 ? Number(s.cpu_count) : 1;
+  const loadRatio = Number.isFinite(load1) ? load1 / coresN : NaN;
+  const loadZone = Number.isFinite(loadRatio) ? (loadRatio >= 0.85 ? " bad" : loadRatio >= 0.5 ? " warn" : " low") : "";
   const percent = p => Number.isFinite(p) ? `${p.toFixed(1)}%` : "—";
   const cards = [
-    ["load", t("sys_load"), (s.loadavg || []).join(" / ") || "—", ""],
-    ["cpu", "CPU", percent(s.cpu_usage), s.cpu_usage, s.cpu_count && `${s.cpu_count} ${t("unit_core")}`],
-    ["mem", t("sys_mem"), percent(mem.percent), mem.percent, mem.total && `${fmtBytes(mem.used)} / ${fmtBytes(mem.total)}`],
-    ["disk", t("sys_disk"), percent(disk.percent), disk.percent, disk.total && `${fmtBytes(disk.used)} / ${fmtBytes(disk.total)}`],
-    ["up", t("sys_up"), fmtUp(s.uptime), ""],
+    ["load", t("sys_load"), (s.loadavg || []).join(" / ") || "—", "", "", loadZone],
+    ["cpu", "CPU", percent(s.cpu_usage), s.cpu_usage, s.cpu_count && `${s.cpu_count} ${t("unit_core")}`, zoneFor("cpu", s.cpu_usage)],
+    ["mem", t("sys_mem"), percent(mem.percent), mem.percent, mem.total && `${fmtBytes(mem.used)} / ${fmtBytes(mem.total)}`, zoneFor("mem", mem.percent)],
+    ["disk", t("sys_disk"), percent(disk.percent), disk.percent, disk.total && `${fmtBytes(disk.used)} / ${fmtBytes(disk.total)}`, zoneFor("disk", disk.percent)],
+    ["up", t("sys_up"), fmtUp(s.uptime), "", "", ""],
   ];
   const bar = $("sysbar");
-  if (bar) bar.innerHTML = cards.map(([k, label, value, p, detail]) => {
+  if (bar) bar.innerHTML = cards.map(([k, label, value, p, detail, z]) => {
     const meter = Number.isFinite(p);
-    return `<div class="stat${meter ? " has-meter" : ""}" data-k="${k}"><div class="label"><span class="lb-ico">${icon(SYS_ICONS[k], 13)}</span>${escHtml(label)}</div><div class="value${zone(p)}">${escHtml(value)}</div>${meter ? `<span class="hp-meter${zone(p)}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, p))}%"></i></span>` : ""}${detail ? `<small class="hp-meter-detail">${escHtml(detail)}</small>` : ""}</div>`;
+    return `<div class="stat${meter ? " has-meter" : ""}" data-k="${k}"><div class="label"><span class="lb-ico">${icon(SYS_ICONS[k], 13)}</span>${escHtml(label)}</div><div class="value${z}">${escHtml(value)}</div>${meter ? `<span class="hp-meter${z}" aria-hidden="true"><i style="width:${Math.max(0, Math.min(100, p))}%"></i></span>` : ""}${detail ? `<small class="hp-meter-detail">${escHtml(detail)}</small>` : ""}</div>`;
   }).join("");
   const sampled = $('hp-resource-sampled');
   const at = Number(s.sampled_at);
@@ -1733,7 +1998,7 @@ async function load(alsoSys) {
         if (publicGithubView() === 'feed') renderPublicFeed();
         if (BOOT.apiData && BOOT.apiData.ok !== false) applyApiData(BOOT.apiData);
         if (BOOT.sysData) renderSys(BOOT.sysData);
-        if (BOOT.vmsData) renderVms(BOOT.vmsData);
+        if (BOOT.machinesData) renderMachines(BOOT.machinesData);
         if (curVmDetailId) openVmDetail(curVmDetailId);
         if (BOOT.chartData !== previousChart) staticChartOffset = 0;
         drawChart();
@@ -1757,7 +2022,7 @@ async function load(alsoSys) {
       } catch (err) {
         console.error("refresh failed", err);
       }
-      if (alsoSys) loadVms(true);
+      if (alsoSys) loadMachines();
     } finally {
       btns.forEach(b => { b.classList.remove("spinning"); b.setAttribute("aria-disabled", "false"); });
       refreshInFlight = null;
@@ -2634,7 +2899,294 @@ async function renderPortalAgent() {
 
 
 
-// --- PVE 虚拟机状态面板 (Windows11 / DEBIAN) ---
+// Fixed host cards. Missing measurements are never presented as zero.
+let machinesCache = { at: 0, data: null, pending: null };
+async function loadMachines() {
+  if (BOOT.static) { renderMachines(BOOT.machinesData); return; }
+  const now = Date.now();
+  if (machinesCache.data && now - machinesCache.at < 30000) { renderMachines(machinesCache.data); return; }
+  if (machinesCache.pending) return machinesCache.pending;
+  machinesCache.pending = (async () => {
+    try {
+      const response = await fetch('/api/machines', {cache: 'no-store'});
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const data = await response.json();
+      machinesCache.data = data;
+      machinesCache.at = Date.now();
+      renderMachines(data);
+      if (typeof syncStaticChartReplay === 'function') syncStaticChartReplay();
+      if (typeof drawChart === 'function') drawChart();
+    } catch (_) { machinesCache.data = null; machinesCache.at = Date.now(); renderMachines(null); if (typeof syncStaticChartReplay === 'function') syncStaticChartReplay(); if (typeof drawChart === 'function') drawChart(); }
+    finally { machinesCache.pending = null; }
+  })();
+  return machinesCache.pending;
+}
+// Validate against a compact ISO-3166 alpha-2 set. Avoid Intl.DisplayNames
+// because static browsers with incomplete ICU data silently lose the flags.
+function machineFlag(value) {
+  const machineRegionCodes = new Set('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW'.split(' '));
+  if (typeof value !== 'string' || !/^[a-z]{2}$/i.test(value.trim())) return '';
+  const code = value.trim().toUpperCase();
+  if (!machineRegionCodes.has(code)) return '';  return String.fromCodePoint(...[...code].map(ch => 0x1f1e6 + ch.charCodeAt(0) - 65));
+}
+let machineRenderedHtml = null;
+const machineServicesOpen = new Set();
+function machineServicePanel(id, links) {
+  const labels = {
+    magpie: ['Magpie', 'spark', 'machine_magpie_desc'],
+    tailremote: ['TailRemote', 'term', 'machine_tailremote_desc'],
+    tailscale: ['Tailscale', 'network', 'machine_tailscale_desc'],
+    'tailscale-second': ['Tailscale #2', 'network', 'machine_tailscale_desc'],
+  };
+  const rows = links.flatMap(link => {
+    if (!link || !Object.hasOwn(labels, link.id) || typeof link.url !== 'string') return [];
+    try {
+      const url = new URL(link.url);
+      if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return [];
+      const isTsAdmin = (link.id === 'tailscale' || link.id === 'tailscale-second') &&
+        url.hostname === 'login.tailscale.com' &&
+        /^\/admin\/machines(?:\/100\.\d{1,3}\.\d{1,3}\.\d{1,3})?$/.test(url.pathname);
+      const isTsServe = /^tail[a-z0-9-]+\.ts\.net$/.test(url.hostname.slice(id.length + 1)) &&
+        url.hostname.startsWith(id + '.') && url.pathname === '/';
+      if (!isTsAdmin && !isTsServe) return [];
+      if (isTsServe) url.hostname = linkHost(url.hostname);
+      const name = typeof link.name === 'string' && link.name.trim() ? link.name.trim() : labels[link.id][0];
+      const detail = typeof link.detail === 'string' && link.detail.trim() ? link.detail.trim() : t(labels[link.id][2]);
+      return [{ id: link.id, url: url.href, name, detail }];
+    } catch (_) { return []; }
+  });
+  if (!rows.length) return null;
+  const button = `<button id="machine-toggle-${id}" type="button" class="hp-machine-toggle" aria-controls="machine-links-${id}" aria-expanded="${machineServicesOpen.has(id)}">
+    <span class="hp-machine-to-services">${icon('server', 14)} ${escHtml(t('machine_services'))}</span>
+    <span class="hp-machine-to-status">${icon('activity', 14)} ${escHtml(t('machine_status_view'))}</span>
+  </button>`;
+  const panel = `<div class="hp-machine-services" id="machine-links-${id}">
+    <div class="hp-machine-service-kicker">${icon('lock', 12)} ${escHtml(t('machine_tailscale_only'))}</div>
+    <ul>${rows.map(({id: service, url, name, detail}) => `<li><a id="machine-link-${id}-${service}" href="${escAttr(url)}" target="_blank" rel="noopener noreferrer">
+      <span class="hp-machine-service-icon">${icon(labels[service][1], 17)}</span><span class="hp-machine-service-label"><strong>${escHtml(name)}</strong><small>${escHtml(detail)}</small></span>${icon('ext', 14)}
+    </a></li>`).join('')}</ul>
+  </div>`;
+  return { button, panel };
+}
+function renderMachines(data) {
+  const el = $('hp-vms-grid');
+  if (!el) return;
+  const items = Array.isArray(data?.machines) ? data.machines : [];
+  const valid = n => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+  const pct = n => valid(n) && n <= 100 ? `${n.toFixed(1)}%` : '—';
+  const total = n => valid(n) && n > 0 ? fmtBytes(n) : '—';
+  const THRESHOLDS = { cpu: [50, 80], mem: [70, 85], disk: [75, 88], swap: [50, 80] };
+  const levelOf = (key, value) => {
+    if (!valid(value) || value > 100) return '';
+    const [warnAt, highAt] = THRESHOLDS[key] || [60, 85];
+    return value >= highAt ? 'high' : value >= warnAt ? 'warn' : 'low';
+  };
+  const loadLevelOf = (load1, coreCount) => {
+    if (!valid(load1)) return '';
+    const ratio = load1 / (Number.isSafeInteger(coreCount) && coreCount > 0 ? coreCount : 1);
+    return ratio >= 0.85 ? 'high' : ratio >= 0.5 ? 'warn' : 'low';
+  };
+  const levelText = lv => lv ? t('machine_level_' + lv) : '';
+  const resource = (key, label, glyph, value, used, max) => {
+    const percent = pct(value);
+    const lv = levelOf(key, value);
+    const cap = total(max) === '—' ? '' : `${total(used)} / ${total(max)}`;
+    const freeBytes = valid(max) && max > 0 && valid(used) ? Math.max(0, max - used) : null;
+    const [warnAt, highAt] = THRESHOLDS[key] || [60, 85];
+    const lines = [lv ? `${label} · ${levelText(lv)}` : label, `${t('machine_tip_usage')}: ${percent}`];
+    if (cap) lines.push(`${t('machine_tip_used_total')}: ${cap}`);
+    if (freeBytes !== null) lines.push(`${t('machine_tip_free')}: ${fmtBytes(freeBytes)}`);
+    if (lv) lines.push(`${t('machine_tip_threshold')}: <${warnAt}% / ${warnAt}–${highAt}% / ≥${highAt}%`);
+    return `<div class="hp-machine-metric" data-resource="${key}"${lv ? ` data-level="${lv}" data-tip-level="${lv}"` : ''} title="${escAttr(lines.join('\n'))}">
+      <span class="hp-machine-metric-label">${icon(glyph, 13)} ${escHtml(label)}</span>
+      <span class="hp-machine-bar" aria-hidden="true"${percent === '—' ? ' data-unavailable' : ''}>${percent === '—' ? '' : `<i style="width:${value}%"></i>`}</span>
+      <div class="hp-machine-reading"><strong>${escHtml(percent)}</strong>${cap ? `<small>${escHtml(cap)}</small>` : ''}</div>
+    </div>`;
+  };
+  const donut = (m, loads, loadPerCore) => {
+    const cpu = valid(m.cpu_percent) ? Math.min(100, m.cpu_percent) : 0;
+    const mem = valid(m.memory_percent) ? Math.min(100, m.memory_percent) : 0;
+    const disk = valid(m.disk_percent) ? Math.min(100, m.disk_percent) : 0;
+    const lv = levelOf('cpu', m.cpu_percent);
+    const tipLines = [
+      lv ? `CPU · ${levelText(lv)}` : 'CPU',
+      `${t('machine_tip_usage')}: ${pct(m.cpu_percent)}`,
+      `${t('machine_tip_load')}: ${loads}`,
+    ];
+    if (loadPerCore) tipLines.push(`${t('machine_tip_load_per_core')}: ${loadPerCore}`);
+    tipLines.push(`${t('machine_memory')}: ${pct(m.memory_percent)}`, `${t('machine_disk')}: ${pct(m.disk_percent)}`);
+    return `<div class="hp-machine-donut"${lv ? ` data-level="${lv}" data-tip-level="${lv}"` : ''} title="${escAttr(tipLines.join('\n'))}" style="--cpu:${cpu}%;--mem:${mem}%;--disk:${disk}%" aria-label="CPU ${pct(m.cpu_percent)}, ${t('machine_memory')} ${pct(m.memory_percent)}, ${t('machine_disk')} ${pct(m.disk_percent)}"><span>${pct(m.cpu_percent)}</span><small>CPU</small></div>`;
+  };
+  const html = ['pve', 'grok-bot'].map(id => {
+    const m = items.find(item => item && item.id === id) || {};
+    const title = id === 'pve' ? `${t('machine_local')} · PVE` : 'grok-bot';
+    const status = ['online', 'offline'].includes(m.status) ? m.status : 'unknown';
+    const uptime = valid(m.uptime_seconds) ? (m.uptime_seconds === 0 ? '00:00:00' : fmtUptimeLang(Math.floor(m.uptime_seconds)) || '00:00:00') : '—';
+    const model = typeof m.cpu_model === 'string' && m.cpu_model.trim() ? m.cpu_model.trim() : '—';
+    const coreCount = Number.isSafeInteger(m.cpu_cores) && m.cpu_cores > 0 ? m.cpu_cores : null;
+    const cores = coreCount ? `${coreCount} ${t('machine_cores')}` : '—';
+    const date = valid(m.sampled_at) && m.sampled_at > 0 ? new Date(m.sampled_at * 1000) : null;
+    const validDate = date && Number.isFinite(date.getTime());
+    const sampled = validDate ? date.toLocaleString(LOCALE_TAG) : '—';
+    const loadArr = Array.isArray(m.loadavg) ? m.loadavg : [];
+    const load1 = loadArr.length ? loadArr[0] : null;
+    const loads = loadArr.length ? loadArr.map(x => valid(x) ? x.toFixed(2) : '—').join(' / ') : '—';
+    const loadLv = loadLevelOf(load1, coreCount);
+    const loadPerCore = valid(load1) && coreCount ? (load1 / coreCount).toFixed(2) : '';
+    const loadHtml = loadArr.length && valid(load1)
+      ? `<span class="hp-machine-load"${loadLv ? ` data-level="${loadLv}"` : ''}><i class="hp-machine-dot" aria-hidden="true"></i> Load <b>${load1.toFixed(2)}</b>${loadArr.length > 1 ? ` / ${loadArr.slice(1).map(x => valid(x) ? x.toFixed(2) : '—').join(' / ')}` : ''}</span>`
+      : `<span>${icon('activity',12)} Load ${escHtml(loads)}</span>`;
+    const overviewTipLines = [
+      model,
+      `${t('machine_tip_model')}: ${cores}`,
+      `${t('machine_tip_load')}: ${loads}`,
+    ];
+    if (loadPerCore) overviewTipLines.push(`${t('machine_tip_load_per_core')}: ${loadPerCore}${loadLv ? ` (${levelText(loadLv)})` : ''}`);
+    const addressLine = (label, tipKey, value) => value
+      ? `<span class="hp-machine-address" title="${escAttr(`${t(tipKey)}\n${label}: ${value}`)}"><b>${escHtml(label)}</b> ${escHtml(value)}</span>` : '';
+    const region = typeof m.region === 'string' && m.region.trim() ? m.region.trim() : 'Region unknown';
+    const flag = machineFlag(m.country_code);
+    const regionTip = id === 'grok-bot' ? t('machine_egress_region_hint') : t('machine_region_hint');
+    const sampledTip = validDate ? `${t('machine_sampled')}\n${sampled}\nISO: ${date.toISOString()}` : `${t('machine_sampled')}: —`;
+    const serviceLinks = BOOT.static ? null : data?.serviceLinks?.[id];
+    const panel = Array.isArray(serviceLinks) ? machineServicePanel(id, serviceLinks) : null;
+    const grokWake = !BOOT.static && id === 'grok-bot' && data && typeof data.grokWake === 'object' ? data.grokWake : null;
+    const wakeButtons = grokWake ? (
+      `<button id="machine-wake-grok-bot" type="button" class="hp-machine-wake" data-grok-wake="${grokWake.configured ? 'trigger' : 'config'}" data-offline="${status !== 'online' ? '1' : '0'}" title="${escAttr(t('grok_wake_btn_tip'))}">${icon('bolt', 13)}<span>${escHtml(t('grok_wake_btn'))}</span></button>` +
+      (grokWake.configured ? `<button id="machine-wake-cfg-grok-bot" type="button" class="hp-machine-wake-cfg" data-grok-wake="config" aria-label="${escAttr(t('grok_wake_cfg_tip'))}" title="${escAttr(t('grok_wake_cfg_tip'))}">${icon('tool', 13)}</button>` : '')
+    ) : '';
+    return `<div class="gpanel hp-vm-card hp-machine-card" data-machine="${id}" data-view="${panel && machineServicesOpen.has(id) ? 'services' : 'status'}"><div class="hp-vm-head"><div class="hp-vm-title-wrap" title="${escAttr(`${title}\n${region}`)}"><span class="hp-machine-avatar"><img src="/static/icons/machine-${id === 'pve' ? 'pve' : 'grok-bot'}.png" alt="${escAttr(title)}"></span><span class="hp-vm-name">${escHtml(title)}</span></div><div class="hp-machine-head-actions"><span class="hp-vm-status-badge ${status === 'online' ? 'running' : 'stopped'}" title="${escAttr(`${title}\n${t('machine_tip_status')}: ${t('machine_' + status)}`)}">${escHtml(t('machine_' + status))}</span>${wakeButtons}${panel?.button || ''}</div></div><div class="hp-machine-views"><div class="hp-machine-status"><div class="hp-machine-location"><span title="${escAttr(regionTip)}">${flag ? `<span class="hp-machine-flag" aria-label="${escAttr(m.country_code.trim().toUpperCase())}">${flag}</span>` : '◉'} ${escHtml(region)}</span>${addressLine('LAN', 'machine_tip_lan', m.lan_ip)}${addressLine('TS', 'machine_tip_ts', m.tailscale_ip)}</div><div class="hp-machine-overview">${donut(m, loads, loadPerCore)}<div class="hp-machine-overview-copy"${loadLv ? ` data-tip-level="${loadLv}"` : ''} title="${escAttr(overviewTipLines.join('\n'))}"><strong>${escHtml(model)}</strong><span>${icon('cpu',12)} ${escHtml(cores)}</span>${loadHtml}</div></div>
+      <div class="hp-machine-values">
+        ${resource('cpu', t('machine_cpu'), 'cpu', m.cpu_percent, null, null)}
+        ${resource('mem', t('machine_memory'), 'mem', m.memory_percent, m.memory_used, m.memory_total)}
+        ${resource('disk', t('machine_disk'), 'disk', m.disk_percent, m.disk_used, m.disk_total)}
+        ${resource('swap', 'Swap', 'swap', m.swap_percent, m.swap_used, m.swap_total)}
+      </div>
+      <div class="hp-machine-timing">
+        <div title="${escAttr(`${t('machine_uptime')}\n${uptime}`)}"><span>${icon('clock', 12)} ${escHtml(t('machine_uptime'))}</span><strong>${escHtml(uptime)}</strong></div>
+        <div class="hp-machine-sampled" title="${escAttr(sampledTip)}"><span>${icon('activity', 12)} ${escHtml(t('machine_sampled'))}</span>${validDate ? `<time datetime="${date.toISOString()}">${escHtml(sampled)}</time>` : '<span>—</span>'}</div>
+      </div></div>${panel?.panel || ''}</div></div>`;
+  }).join('');
+  if (machineRenderedHtml === html && el.children.length) return;
+  machineRenderedHtml = html;
+  if (machineTooltip) machineTooltip.hidden = true;
+  const previousAvatars = new Map([...el.querySelectorAll('.hp-machine-avatar img')].map((img, i) => [i, img]));
+  const staging = document.createElement('div');
+  staging.innerHTML = html;
+  [...staging.querySelectorAll('.hp-machine-avatar img')].forEach((img, i) => {
+    const previous = previousAvatars.get(i);
+    if (previous && previous.getAttribute('src') === img.getAttribute('src')) { previous.alt = img.alt; img.replaceWith(previous); }
+  });
+  staging.querySelectorAll('[title]').forEach(node => {
+    node.dataset.machineTip = node.getAttribute('title');
+    node.removeAttribute('title');
+    node.setAttribute('aria-describedby', 'hp-machine-tooltip');
+  });
+  const focused = document.activeElement?.id;
+  el.replaceChildren(...staging.childNodes);
+  if (focused?.startsWith('machine-toggle-') || focused?.startsWith('machine-link-') || focused?.startsWith('machine-wake-')) {
+    $(focused)?.focus({preventScroll: true});
+  }
+  ensureMachineTooltip(el);
+}
+
+let machineTooltip;
+function ensureMachineTooltip(grid) {
+  if (machineTooltip) return;
+  machineTooltip = document.createElement('div');
+  machineTooltip.id = 'hp-machine-tooltip';
+  machineTooltip.className = 'hp-machine-tooltip';
+  machineTooltip.setAttribute('role', 'tooltip');
+  machineTooltip.hidden = true;
+  document.body.append(machineTooltip);
+  let active = null;
+  const renderTipContent = (text, level) => {
+    const lines = String(text).split('\n').map(s => s.trim()).filter(Boolean);
+    if (lines.length <= 1) {
+      machineTooltip.textContent = text;
+      delete machineTooltip.dataset.level;
+      return;
+    }
+    if (level) machineTooltip.dataset.level = level;
+    else delete machineTooltip.dataset.level;
+    const frag = document.createDocumentFragment();
+    const head = document.createElement('div');
+    head.className = 'hp-tip-head';
+    if (level) {
+      const dot = document.createElement('i');
+      dot.className = 'hp-tip-dot';
+      head.append(dot);
+    }
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = lines[0];
+    head.append(titleSpan);
+    frag.append(head);
+    const body = document.createElement('div');
+    body.className = 'hp-tip-body';
+    for (const line of lines.slice(1)) {
+      const idx = line.indexOf(': ');
+      if (idx > 0 && idx < 28) {
+        const row = document.createElement('div');
+        row.className = 'hp-tip-row';
+        const k = document.createElement('span');
+        k.textContent = line.slice(0, idx);
+        const v = document.createElement('strong');
+        v.textContent = line.slice(idx + 2);
+        row.append(k, v);
+        body.append(row);
+      } else {
+        const p = document.createElement('div');
+        p.className = 'hp-tip-note';
+        p.textContent = line;
+        body.append(p);
+      }
+    }
+    frag.append(body);
+    machineTooltip.replaceChildren(frag);
+  };
+  const show = node => {
+    const text = node?.dataset.machineTip;
+    if (!text) return;
+    active = node;
+    renderTipContent(text, node.dataset.tipLevel || '');
+    machineTooltip.hidden = false;
+    const rect = node.getBoundingClientRect();
+    const tip = machineTooltip.getBoundingClientRect();
+    const bottomPad = innerWidth <= 700 ? 92 : 12;
+    const maxTop = Math.max(8, innerHeight - tip.height - bottomPad);
+    const left = Math.max(8, Math.min(innerWidth - tip.width - 8, rect.left + rect.width / 2 - tip.width / 2));
+    const rawTop = rect.top - tip.height - 10 >= 8 ? rect.top - tip.height - 10 : rect.bottom + 10;
+    machineTooltip.style.left = `${left}px`;
+    machineTooltip.style.top = `${Math.max(8, Math.min(maxTop, rawTop))}px`;
+  };
+  const hide = node => { if (active === node) { active = null; machineTooltip.hidden = true; } };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('scroll', () => { if (active) { active = null; machineTooltip.hidden = true; } }, { passive: true, capture: true });
+    document.addEventListener('pointerdown', event => { if (active && !event.target.closest('[data-machine-tip]')) { active = null; machineTooltip.hidden = true; } });
+  }
+  grid.addEventListener('click', event => {
+    const wakeBtn = event.target.closest('[data-grok-wake]');
+    if (wakeBtn) {
+      active = null;
+      machineTooltip.hidden = true;
+      if (typeof handleGrokWakeAction === 'function') handleGrokWakeAction(wakeBtn.dataset.grokWake, wakeBtn);
+      return;
+    }
+    const button = event.target.closest('.hp-machine-toggle');
+    const card = button?.closest('[data-machine]');
+    if (!card) return;
+    const show = card.dataset.view !== 'services';
+    if (show) machineServicesOpen.add(card.dataset.machine);
+    else machineServicesOpen.delete(card.dataset.machine);
+    card.dataset.view = show ? 'services' : 'status';
+    button.setAttribute('aria-expanded', String(show));
+  });
+  grid.addEventListener('pointerover', event => { const node = event.target.closest('[data-machine-tip]'); if (node && !node.contains(event.relatedTarget)) show(node); });
+  grid.addEventListener('pointerout', event => { const node = event.target.closest('[data-machine-tip]'); if (node && !node.contains(event.relatedTarget)) hide(node); });
+  grid.addEventListener('focusin', event => show(event.target.closest('[data-machine-tip]')));
+  grid.addEventListener('focusout', event => { const node = event.target.closest('[data-machine-tip]'); if (node && !node.contains(event.relatedTarget)) hide(node); });
+  grid.addEventListener('click', event => { if (event.target.closest('[data-grok-wake]')) return; const node = event.target.closest('[data-machine-tip]'); if (node) show(node); });
+}
 let vmsCache = { t: 0, data: null };
 async function loadVms(force) {
   if (BOOT.static) {
@@ -2812,6 +3364,7 @@ const VM_CHARTS = {
 };
 let vmPeriod = "hour", vmExpanded = null, vmHistory = Object.create(null);
 
+const SAMPLE_INFO_SVG = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M8 7.2V11"/><circle cx="8" cy="4.8" r=".5" fill="currentColor" stroke="none"/></svg>';
 function sampledInfoText(el, text) {
   if (!el) return;
   el.hidden = !text;
@@ -2820,7 +3373,7 @@ function sampledInfoText(el, text) {
   const details = document.createElement('details');
   details.className = 'sample-info';
   const summary = document.createElement('summary');
-  summary.textContent = 'ⓘ';
+  summary.innerHTML = SAMPLE_INFO_SVG;
   summary.title = text;
   summary.setAttribute('aria-label', text);
   const pop = document.createElement('span');
@@ -2839,7 +3392,7 @@ function sampledInfo(el, label, body, time) {
   const summary = document.createElement('summary');
   summary.setAttribute('aria-label', label);
   summary.title = label;
-  summary.textContent = 'ⓘ';
+  summary.innerHTML = SAMPLE_INFO_SVG;
   const pop = document.createElement('span');
   pop.className = 'sample-info-pop';
   pop.textContent = body;
@@ -3361,8 +3914,8 @@ async function renderOverview(apiData) {
   renderAlerts(alerts);
   updateBadge(nAlert);
 
-  // 渲染首页工作台活动流与 PVE 虚拟机
-  loadVms();
+  // 渲染首页工作台活动流与机器状态
+  loadMachines();
   if (!BOOT.static) renderHomeActivityLog(events, goals);
 }
 function renderHomeTiles(services) {
@@ -4477,10 +5030,6 @@ async function renderTmuxPage() {
   }
 
   const { sessions, summary } = data;
-  if (!BOOT.static && !authState.authenticated && !sessions.length) {
-    body.innerHTML = authReadNotice();
-    return;
-  }
 
   // 1. 顶部汇总卡片
   const statsEl = $("tmux-stats");
@@ -4675,10 +5224,6 @@ async function renderTmuxPage() {
 async function openTmuxSheet(sname, target) {
   const sheet = $("tmux-term-sheet");
   if (!sheet) return;
-  if (!BOOT.static) {
-    try { await requestAuth("session"); } catch (_) { updateAuthState({ authenticated: false, available: false }); }
-    if (!authState.authenticated) { await loginToConsole(); return; }
-  }
 
   // 优先用已有缓存立即开窗(内容本身由 capture 接口拉取), 无缓存才阻塞请求, 避免并发扫描卡顿
   const data = (tmuxHubCache.data && tmuxHubCache.data.sessions) ? tmuxHubCache.data : await fetchTmuxData();
@@ -6461,11 +7006,15 @@ function renderAccountRow(acc, provider, isSec = false) {
     errorHtml = `<div class="mp-acc-error">${escHtml(acc.error)}</div>`;
   }
 
+  const sourceBadge = !BOOT.static && nativeMagpieSource === 'all' && acc.machineSource
+    ? `<span class="mp-acc-source">${escHtml(magpieSourceLabel(acc.machineSource))}</span>` : "";
+
   return `
     <div class="mp-account-row">
-      ${userDisp || planDisp ? `
+      ${userDisp || planDisp || sourceBadge ? `
         <div class="mp-acc-head">
           <span class="mp-acc-email ${isMaskedCls}" title="${escAttr(userDisp)}">${escHtml(userDisp)}</span>
+          ${sourceBadge}
           ${planDisp ? `<span class="mp-acc-plan">${escHtml(planDisp)}</span>` : ""}
         </div>
       ` : ""}
@@ -6709,12 +7258,53 @@ function renderMagpieUsage(d) {
 
 }
 
+const magpieUsageViewCache = new Map();
 async function refreshMagpieUsage(force = false) {
   const container = $("agent-view-usage");
   if (!container || container.hidden) return;
   const kpis = $("mp-kpis");
-  if(kpis && !kpis.children.length) kpis.innerHTML=`<div class="gempty mp-loading">${escHtml(t("a_loading"))}</div>`;
   const requestedPeriod = curMagpiePeriod;
+  const requestedSource = BOOT.static ? 'pve' : nativeMagpieSource;
+  if (!BOOT.static) {
+    const cacheKey = `${requestedPeriod}:${requestedSource}`;
+    const cached = magpieUsageViewCache.get(cacheKey);
+    const applyLive = (live) => {
+      renderMagpieUsage(live);
+      const freshness = $('mp-fresh-time');
+      const hosts = (live.sources || [requestedSource]).map(magpieSourceLabel);
+      const sampled = live.fetched_at ? new Date(live.fetched_at * 1000).toLocaleString(LOCALE_TAG, {hour:'2-digit', minute:'2-digit'}) : '';
+      let text = requestedSource === 'all'
+        ? (hosts.length ? t(hosts.length === 2 ? 'hp_usage_both' : 'hp_usage_partial', {hosts:hosts.join(' + '), time:sampled}) : '')
+        : `${magpieSourceLabel(requestedSource)}${sampled ? ' · ' + sampled : ''}`;
+      if (live.grokSleeping && live.grokLastSeen && requestedSource !== 'pve') {
+        text = [text, t('grok_sleeping_cached', {time: formatGrokCachedTime(live.grokLastSeen)})].filter(Boolean).join(' · ');
+      }
+      sampledInfoText(freshness, text);
+    };
+    if (cached && !force && Date.now() - cached.at < 30000) {
+      applyLive(cached.data);
+      return;
+    }
+    if (cached) applyLive(cached.data);
+    else if (kpis && !kpis.children.length) kpis.innerHTML = `<div class="gempty mp-loading">${escHtml(t("a_loading"))}</div>`;
+    try {
+      const live = await tlGet(`/api/magpie/native/usage/view?period=${encodeURIComponent(requestedPeriod)}&source=${encodeURIComponent(requestedSource)}`);
+      if (curMagpiePeriod !== requestedPeriod || nativeMagpieSource !== requestedSource) return;
+      if (live && live.ok) {
+        magpieUsageViewCache.set(cacheKey, {at: Date.now(), data: live});
+        applyLive(live);
+        return;
+      }
+    } catch (_) {}
+    if (curMagpiePeriod !== requestedPeriod || nativeMagpieSource !== requestedSource) return;
+    if (requestedSource === 'grok-bot') {
+      renderMagpieUsage({ok: false, quotas: []});
+      sampledInfoText($('mp-fresh-time'), t('mp_source_unavailable', {source: magpieSourceLabel('grok-bot')}));
+      return;
+    }
+  } else if (kpis && !kpis.children.length) {
+    kpis.innerHTML = `<div class="gempty mp-loading">${escHtml(t("a_loading"))}</div>`;
+  }
   const [machine, snapshot] = await Promise.all([readMachineSnapshot(force), loadStaticMagpieSnapshot(force)]);
   if (curMagpiePeriod !== requestedPeriod) return;
   const page = machineSnapshotPage(machine);
@@ -7001,6 +7591,36 @@ function renderStaticRoutingGroups(host) {
     }).join('')}</div>`;
 }
 
+function syncNativeUsageSummary(host, selection) {
+  let summary = host.querySelector(':scope > .magpie-source-summary');
+  const shouldShow = !BOOT.static && selection === 'all' && curUsageTab === 'magpie-usage';
+  if (!shouldShow) {
+    if (summary) summary.hidden = true;
+    return;
+  }
+  if (!summary) {
+    summary = document.createElement('section');
+    summary.className = 'magpie-source-summary';
+    host.prepend(summary);
+  }
+  summary.hidden = false;
+  const request = String(Date.now());
+  summary.dataset.request = request;
+  if (!summary.querySelector('.mp-kpis')) summary.textContent = t('a_loading');
+  tlGet('/api/magpie/native/usage/summary?source=all').then(data => {
+    if (summary.dataset.request !== request || nativeMagpieSource !== 'all' || curUsageTab !== 'magpie-usage') return;
+    const warnings = (data?.unavailable || []).map(name => t('mp_source_unavailable', {source:magpieSourceLabel(name)}));
+    if (data?.differentDays) warnings.push(t('mp_source_different_days'));
+    summary.innerHTML = `<h3>${escHtml(t('mp_source_today'))}</h3>` +
+      (data?.ok ? `<div class="agent-kpi-grid mp-kpis">${magpieKpisHtml(data)}</div>` : '') +
+      (warnings.length ? `<p role="status">${warnings.map(escHtml).join(' · ')}</p>` : '');
+  }).catch(() => {
+    if (summary.dataset.request === request && nativeMagpieSource === 'all') {
+      summary.textContent = t('mp_source_unavailable', {source:magpieSourceLabel('all')});
+    }
+  });
+}
+
 async function ensureNativeMagpie(view,refresh=false) {
   const routing = view === 'routing';
   const groups = view === 'groups';
@@ -7012,7 +7632,8 @@ async function ensureNativeMagpie(view,refresh=false) {
   if (BOOT.static && routing) {
     $('btn-atab-routing')?.querySelector('span')?.replaceChildren(t('hp_route_snapshot_title'));
   }
-  const useSnapshot = BOOT.static || view === 'usage';
+  const useSnapshot = BOOT.static;
+  syncMagpieSourceSwitchers();
   let snapshot = null, usingRouteFallback = false, snapshotPromise = null;
   if (useSnapshot && BOOT.static && routing) {
     const magpieUrl = sharedSnapshotUrl('magpie');
@@ -7045,30 +7666,91 @@ async function ensureNativeMagpie(view,refresh=false) {
     host.innerHTML=`<div class="gempty">${escHtml(staticMagpieEmpty())}</div>`;
     return;
   }
-  let component=nativeMagpieViews[view];
-  if(!component){
-    component=document.createElement('section');component.className='magpie-native-view';component.id='magpie-native-'+view;
-    component.setAttribute('aria-label',t(routing?'agent_sub_routing':groups?'agent_sub_groups':'agent_sub_magpie_usage'));
-    component.textContent=t('a_loading');
-    nativeMagpieViews[view]=component;
-    if (view === 'usage') {
-      const freshness=document.createElement('p');freshness.className='magpie-snapshot-freshness';freshness.id='magpie-native-freshness';
-      freshness.setAttribute('role','note');
-      host.replaceChildren(freshness,component);
-    } else host.replaceChildren(component);
-    new IntersectionObserver(entries=>{for(const entry of entries)nativeMagpiePost(component,{type:'svc-magpie-active',active:entry.isIntersecting});}).observe(component);
+  const selection = BOOT.static ? 'pve' : nativeMagpieSource;
+  if (view === 'usage') syncNativeUsageSummary(host, selection);
+  function mount(registry, source, extra = false) {
+    let component = registry[view];
+    if (!component || component.parentNode !== host) {
+      component = document.createElement('section');
+      component.className = 'magpie-native-view' + (view === 'usage' ? ' magpie-native-usage' : '');
+      component.id = 'magpie-native-' + view + (extra ? '-remote' : '');
+      registry[view] = component;
+      if (view === 'usage' && BOOT.static) {
+        const freshness = document.createElement('p'); freshness.className = 'magpie-snapshot-freshness'; freshness.id = 'magpie-native-freshness';
+        freshness.setAttribute('role','note'); host.replaceChildren(freshness);
+      }
+      host.append(component);
+      new IntersectionObserver(entries => {
+        for (const entry of entries) nativeMagpiePost(component, {type:'svc-magpie-active',active:entry.isIntersecting});
+      }).observe(component);
+    }
+    const bannerId = component.id + '-source';
+    let banner = host.querySelector('#' + bannerId);
+    if (!BOOT.static && !banner) {
+      banner = document.createElement('div');
+      banner.id = bannerId;
+      banner.className = 'magpie-source-banner';
+      component.before(banner);
+    }
+    const editable = groups && selection === 'pve' && source === 'pve';
+    if (banner) {
+      const gw = currentGrokWakeState();
+      const grokSleeping = source === 'grok-bot' && !!gw?.peer?.sleeping;
+      const showBanner = !BOOT.static && (selection === 'all' || (groups && source !== 'pve') || grokSleeping);
+      banner.hidden = !showBanner;
+      if (showBanner) {
+        const notes = [];
+        if (grokSleeping) {
+          const ct = formatGrokCachedTime(gw.peer.lastSeenAt);
+          notes.push(ct ? t('grok_sleeping_cached', { time: ct }) : t('grok_sleeping_short'));
+        }
+        if (groups && !editable) notes.push(t('st_readonly'));
+        const note = notes.length ? `<small>${escHtml(notes.join(' · '))}</small>` : '';
+        const wakeInline = grokSleeping
+          ? `<button type="button" class="grok-wake-inline" data-grok-wake="${gw?.configured ? 'trigger' : 'config'}">${icon('bolt', 12)}<span>${escHtml(t('grok_wake_btn'))}</span></button>`
+          : '';
+        banner.innerHTML = `<span>${icon('server', 13)} ${escHtml(magpieSourceLabel(source))}</span>${note}${wakeInline}`;
+        const inlineBtn = banner.querySelector('.grok-wake-inline');
+        if (inlineBtn) inlineBtn.addEventListener('click', () => handleGrokWakeAction(inlineBtn.dataset.grokWake, inlineBtn));
+      }
+    }
+    component.hidden = false;
+    component.setAttribute('aria-label', t(routing?'agent_sub_routing':groups?'agent_sub_groups':'agent_sub_magpie_usage') + ' · ' + magpieSourceLabel(source));
+    if (!component.magpieReady || component.magpieSource !== source || component.magpieEditable !== editable || component.magpieSnapshot !== snapshot || (refresh && !useSnapshot)) {
+      component.textContent = t('a_loading');
+      component.magpieSource = source;
+      component.magpieEditable = editable;
+      component.magpieSnapshot = snapshot;
+      component.magpieMachineFallback = usingRouteFallback;
+      const ready = window.mountSvcMagpie(component, {view, groupEditor:editable, source, lang:LANG, theme:nativeMagpieTheme(), snapshot,
+        onUnavailable: unavailable => { if (component.magpieReady === ready) component.textContent = unavailable ? t('mp_source_unavailable', {source:magpieSourceLabel(source)}) : ''; },
+        showSnapshotFlow:BOOT.static && routing, usageTab:view==='usage'?NATIVE_USAGE_TABS[curUsageTab]:undefined});
+      component.magpieReady = ready;
+      ready.then(() => {
+        if (component.magpieReady !== ready) return;
+        nativeMagpiePost(component, {type:'svc-magpie-active',active:!!component.getClientRects().length});
+        if (view === 'usage') nativeMagpiePost(component, {type:'svc-magpie-usage-tab', tab:NATIVE_USAGE_TABS[curUsageTab]});
+      }).catch(error => {
+        if (component.magpieReady !== ready) return;
+        component.magpieReady = null;
+        component.textContent = t('mp_source_unavailable', {source:magpieSourceLabel(source)});
+      });
+    }
+    return component;
   }
-  if (view === 'usage') {
-    const freshness=host.querySelector('#magpie-native-freshness');
-    const text=magpieSnapshotFreshnessText();
-    freshness.textContent=text;
-    freshness.hidden=!text;
+  const component = mount(nativeMagpieViews, selection === 'all' ? 'pve' : selection);
+  const remote = selection === 'all' ? mount(nativeMagpieExtra, 'grok-bot', true) : nativeMagpieExtra[view];
+  if (remote && selection !== 'all') {
+    remote.hidden = true;
+    const banner = host.querySelector('#' + remote.id + '-source');
+    if (banner) banner.hidden = true;
   }
-  if (!component.magpieReady || (useSnapshot && component.magpieSnapshot !== snapshot)) {
-    component.magpieSnapshot = snapshot;
-    component.magpieMachineFallback = usingRouteFallback;
-    component.magpieReady=window.mountSvcMagpie(component,{view:routing?'routing':view,groupEditor:groups,lang:LANG,theme:nativeMagpieTheme(),snapshot,showSnapshotFlow:BOOT.static && routing,usageTab:view==='usage'?NATIVE_USAGE_TABS[curUsageTab]:undefined}).then(()=>{nativeMagpiePost(component,{type:'svc-magpie-active',active:!!component.getClientRects().length});}).catch(error=>{component.magpieReady=null;component.textContent=t('a_fail',{e:error.message});console.error(error);});
-  } else if (!useSnapshot && refresh && component.magpieReload) component.magpieReady=component.magpieReload();
+  const freshness = host.querySelector('#magpie-native-freshness');
+  if (freshness) {
+    const text = magpieSnapshotFreshnessText();
+    freshness.textContent = text;
+    freshness.hidden = !text;
+  }
   if (usingRouteFallback) snapshotPromise.then(fresh => {
     if (fresh && component.magpieSnapshot === snapshot) {
       component.magpieSnapshot = null;
@@ -7076,27 +7758,17 @@ async function ensureNativeMagpie(view,refresh=false) {
       ensureNativeMagpie(view).catch(() => {});
     }
   }).catch(() => {});
-  return component.magpieReady;
+  return Promise.allSettled([component.magpieReady, ...(selection === 'all' && remote ? [remote.magpieReady] : [])]);
 }
-window.addEventListener('pagehide',()=>Object.values(nativeMagpieViews).forEach(view=>view.magpieDispose?.()));
-new MutationObserver(()=>Object.values(nativeMagpieViews).forEach(view=>nativeMagpiePost(view,{type:'svc-magpie-theme',theme:nativeMagpieTheme()}))).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+window.addEventListener('pagehide',()=>allNativeMagpieViews().forEach(view=>view.magpieDispose?.()));
+new MutationObserver(()=>allNativeMagpieViews().forEach(view=>nativeMagpiePost(view,{type:'svc-magpie-theme',theme:nativeMagpieTheme()}))).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
 async function refreshMagpieRouting(force=false) { ensureNativeMagpie('routing',force); }
 
 async function loadMagpieProviders(force = false) {
-  if (BOOT.static) return BOOT.magpieProviders || { ok: false, providers: [], presets: {} };
-  if (!force && magpieProvidersCache && Date.now()/1000 - magpieProvidersCache.fetched_at < 30) {
-    return magpieProvidersCache;
-  }
-  try {
-    const r = await tlGet(`/api/magpie/providers${force ? "?refresh=1" : ""}`);
-    if (r) {
-      magpieProvidersCache = r;
-      return r;
-    }
-  } catch (e) {
-    console.warn("loadMagpieProviders error:", e);
-  }
-  return magpieProvidersCache || { ok: false, providers: [], presets: {} };
+  return await tlGet(`/api/magpie/native/providers?source=${encodeURIComponent(nativeMagpieSource)}`).catch(error => {
+    console.warn('loadMagpieProviders error:', error);
+    return {ok:false,providers:[],presets:{}};
+  });
 }
 
 const ICON_ALIASES = {
@@ -7184,7 +7856,6 @@ async function switchMagpieProvider(button) {
   providerSwitchBusy = true;
   button.disabled = true;
   try {
-    if (!authState.authenticated) await requestAuth('login');
     const enabled = !!provider.off;
     if (!enabled && !await uiConfirm(t('mp_provider_confirm_off', {name:provider.name || id}))) return;
     const response = await apiPost('/api/magpie/providers/switch', {id, enabled});
@@ -7288,7 +7959,7 @@ function renderMagpieProviders(data) {
           <span class="ic">${renderProviderIcon(pv.icon, (pv.name || pv.id)[0])}</span>
         </div>
         <div class="mp-pv-who">
-          <div class="mp-pv-name">${escHtml(pv.name || pv.id)}</div>
+          <div class="mp-pv-name">${escHtml(pv.name || pv.id)}${!BOOT.static && nativeMagpieSource === 'all' && pv.machineSource ? ` <span class="mp-acc-source">${escHtml(magpieSourceLabel(pv.machineSource))}</span>` : ''}</div>
           <div class="mp-pv-sub">${subText}</div>
         </div>
         <div class="mp-pv-right">
@@ -7297,7 +7968,7 @@ function renderMagpieProviders(data) {
             <span class="mp-pv-status-dot ${isOff ? 'off' : ''}"></span>
             <span class="${isMonoKey ? 'pii is-masked' : ''}" title="${escAttr(displayKeyLabel)}">${escHtml(displayKeyLabel)}</span>
           </div>
-          ${!BOOT.static && !BOOT.readonly && !data.stale && pv.id ? `<button type="button" class="mp-pv-switch" role="switch" aria-checked="${!isOff}" aria-label="${escAttr(t('mp_provider_switch', {name:pv.name || pv.id}))}" data-provider-switch="${escAttr(pv.id)}"><span aria-hidden="true"></span></button>` : ''}
+      ${!BOOT.static && !BOOT.readonly && !data.stale && pv.id && nativeMagpieSource === 'pve' ? `<button type="button" class="mp-pv-switch" role="switch" aria-checked="${!isOff}" aria-label="${escAttr(t('mp_provider_switch', {name:pv.name || pv.id}))}" data-provider-switch="${escAttr(pv.id)}"><span aria-hidden="true"></span></button>` : ''}
         </div>
       </div>
     `;
@@ -7305,20 +7976,11 @@ function renderMagpieProviders(data) {
 }
 
 async function refreshMagpieProviders(force = false) {
-  const container = $("agent-view-providers");
-  if (!container || container.hidden) return;
-  const listEl = $("mp-providers-list");
-  if (magpieProvidersCache && !force && Date.now()/1000 - magpieProvidersCache.fetched_at < 30) {
-    renderMagpieProviders(magpieProvidersCache);
-    return;
-  }
-  if (listEl && (!listEl.children.length || force)) {
-    listEl.innerHTML = `<div class="gempty" style="padding:48px 16px;"><span class="spin" style="display:inline-block;margin-right:8px;">◌</span>${escHtml(t("a_loading"))}</div>`;
-  }
-  const d = await loadMagpieProviders(force);
-  renderMagpieProviders(d);
+  const el = $("agent-view-providers");
+  if (!el || el.hidden) return;
+  const data = await loadMagpieProviders(force);
+  renderMagpieProviders(data);
 }
-
 
 // Masking reads only aggregate fields. Never interpolate snapshot strings except
 // canonical calendar days, and never fall back to an unmapped ID as a label.
@@ -7564,7 +8226,9 @@ async function refreshUsagePage(force=false) {
   if (Object.hasOwn(NATIVE_USAGE_TABS, curUsageTab)) {
     const tab = curUsageTab;
     await ensureNativeMagpie('usage', force);
-    if (curUsageTab === tab) nativeMagpiePost(nativeMagpieViews.usage, {type:'svc-magpie-usage-tab', tab:NATIVE_USAGE_TABS[tab]});
+    if (curUsageTab === tab) [nativeMagpieViews.usage, nativeMagpieExtra.usage].forEach(component => {
+      if (!component?.hidden) nativeMagpiePost(component, {type:'svc-magpie-usage-tab', tab:NATIVE_USAGE_TABS[tab]});
+    });
     return;
   }
   return refreshMagpieUsage(force);
@@ -7572,7 +8236,7 @@ async function refreshUsagePage(force=false) {
 function initUsagePage() {
   const host=$("usage-page");if(!host)return;host.hidden=false;
   setupMagpieLinks();bindMagpieUsageControls();
-  bindTrendInteraction();
+  initMagpieSourceSelectors();
   if(BOOT.static && !BOOT.magpieUsagePeriods?.[curMagpiePeriod]?.ok){
     curMagpiePeriod=["all","30d","7d","today"].find(period=>BOOT.magpieUsagePeriods?.[period]?.ok) || "today";
     $("mp-period-filters")?.querySelectorAll("[data-mpp]").forEach(chip => {
@@ -7595,7 +8259,11 @@ function initUsagePage() {
       }
     });
     $('agent-view-usage').hidden = tab !== 'usage';
-    $('agent-view-magpie-usage').hidden = !Object.hasOwn(NATIVE_USAGE_TABS, tab);
+    const nativeHost = $('agent-view-magpie-usage');
+    if (nativeHost) {
+      nativeHost.hidden = !Object.hasOwn(NATIVE_USAGE_TABS, tab);
+      syncNativeUsageSummary(nativeHost, BOOT.static ? 'pve' : nativeMagpieSource);
+    }
     const maskingView = $('masking-view');
     if (maskingView) maskingView.hidden = tab !== 'masking';
   };
@@ -7644,7 +8312,9 @@ function paintHomeRoutes(host, rows, count, fallback, snapshot = false) {
       const status = row.time
         ? `<time datetime="${row.time.toISOString()}" title="${escAttr(row.time.toLocaleString(LOCALE_TAG))}">${escHtml(row.time.toLocaleTimeString(LOCALE_TAG, {hour:'2-digit', minute:'2-digit'}))}</time>`
         : escHtml(t('hp_route_' + row.state));
-      return `<div class="hp-route-lane" data-state="${escAttr(row.state)}"><span class="hp-route-index" aria-hidden="true">0${i+1}</span><div class="hp-route-path">${parts}</div><span class="hp-route-state" data-state="${escAttr(row.state)}">${status}${i === 0 && count > 3 ? ` <small title="${escAttr(t('hp_route_more_active'))}">+${count - 3}</small>` : ''}</span></div>`;
+      const sourceTag = !snapshot && !BOOT.static && nativeMagpieSource === 'all' && row.machineSource
+        ? `<span class="hp-route-source">${escHtml(magpieSourceLabel(row.machineSource))}</span>` : '';
+      return `<div class="hp-route-lane" data-state="${escAttr(row.state)}"><span class="hp-route-index" aria-hidden="true">0${i+1}</span><div class="hp-route-path">${parts}</div><span class="hp-route-state" data-state="${escAttr(row.state)}">${sourceTag}${status}${i === 0 && count > 3 ? ` <small title="${escAttr(t('hp_route_more_active'))}">+${count - 3}</small>` : ''}</span></div>`;
     }).join('');
     if (host.routeMarkup !== markup) { host.routeMarkup = markup; host.innerHTML = markup; }
   };
@@ -7685,20 +8355,27 @@ function startHomeRoutes() {
     if (event.target.matches?.('.hp-route-native-icon')) event.target.hidden = true;
   }, true);
   paintHomeRoutes(host, [], 0, 'loading');
-  async function refresh() {
-    if (busy || !visible || document.hidden || !(isMobile() ? page === 0 : curCat === 'home')) return;
+  async function refresh(force = false) {
+    if (busy || (!force && (!visible || document.hidden || !(isMobile() ? page === 0 : curCat === 'home')))) return;
     busy = true;
     try {
-      const response = await fetch('/api/magpie/home-routes', {cache:'no-store', signal:AbortSignal.timeout(20000)});
+      const response = await fetch('/api/magpie/home-routes?source=' + encodeURIComponent(nativeMagpieSource), {cache:'no-store', signal:AbortSignal.timeout(20000)});
       if (!response.ok) throw new Error();
       const data = await response.json();
-      paintHomeRoutes(host, data.rows, data.activeCount, 'idle');
+      paintHomeRoutes(host, data.rows, data.activeCount, data.ok ? 'idle' : 'offline');
     } catch (_) { paintHomeRoutes(host, [], 0, 'offline'); }
     finally { busy = false; }
   }
+  let routeTimer = null;
+  const scheduleNext = () => {
+    clearTimeout(routeTimer);
+    const delay = nativeMagpieSource === 'pve' ? 4000 : 12000;
+    routeTimer = setTimeout(() => { refresh().finally(scheduleNext); }, delay);
+  };
+  host.refreshMagpieHomeRoutes = () => { clearTimeout(routeTimer); refresh(true).finally(scheduleNext); };
   new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; if (visible) refresh(); }).observe(section);
-  document.addEventListener('visibilitychange', refresh);
-  setInterval(refresh, 4000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  scheduleNext();
 }
 function renderHomeSnapshotTotals(projection) {
   const counts = {
@@ -7747,13 +8424,30 @@ function renderHomeQuotas(accounts) {
     const iconBase = BOOT.static ? './static/magpie-native/icons/' : '/static/magpie-native/icons/';
     const monoIcons = new Set(['grok']);
     return `<li><section class="hp-quota-card"${dial(row) ? ` title="${escAttr(dial(row))}"` : ''}>
-      <div class="hp-quota-name">${iconName ? (monoIcons.has(iconName) ? `<i class="hp-quota-icon hp-quota-icon-mono" style="--quota-icon:url('${escAttr(iconBase + iconName + '.svg')}')" aria-hidden="true"></i>` : `<img class="hp-quota-icon" src="${escAttr(iconBase + iconName + '.svg')}" alt="" width="16" height="16" loading="lazy">`) : ''}<strong>${escHtml(row.name)}</strong>${row.plan ? `<small>${escHtml(row.plan)}</small>` : ''}</div>
+      <div class="hp-quota-name">${iconName ? (monoIcons.has(iconName) ? `<i class="hp-quota-icon hp-quota-icon-mono" style="--quota-icon:url('${escAttr(iconBase + iconName + '.svg')}')" aria-hidden="true"></i>` : `<img class="hp-quota-icon" src="${escAttr(iconBase + iconName + '.svg')}" alt="" width="16" height="16" loading="lazy">`) : ''}<strong>${escHtml(row.name)}</strong>${!BOOT.static && nativeMagpieSource === 'all' && row.machineSource ? `<small class="hp-quota-source">${escHtml(magpieSourceLabel(row.machineSource))}</small>` : ''}${row.plan ? `<small>${escHtml(row.plan)}</small>` : ''}</div>
       ${balance}${windows ? `<ul class="hp-quota-windows">${windows}</ul>` : ''}${nextReset}${resets}
     </section></li>`;
   }).join('');
   note.textContent = t('hp_quota_snapshot');
 }
 let homeUsageForcePending = false;
+const homeMagpieSummaryCache = {
+  usage:{source:'', at:0, data:null, pending:null},
+  quotas:{source:'', at:0, data:null, pending:null},
+};
+async function loadHomeMagpieSummary(kind, force=false) {
+  const source = nativeMagpieSource, cache = homeMagpieSummaryCache[kind];
+  if (!force && cache.source === source && cache.data && Date.now() - cache.at < 300000) return cache.data;
+  if (cache.pending && cache.source === source) return cache.pending;
+  cache.source = source;
+  const endpoint = kind === 'usage' ? 'usage/summary' : 'usage/quotas/summary';
+  const pending = tlGet(`/api/magpie/native/${endpoint}?source=${encodeURIComponent(source)}`)
+    .then(data => { if (cache.source === source) { cache.data = data; cache.at = Date.now(); } return data; })
+    .catch(() => null)
+    .finally(() => { if (cache.pending === pending) cache.pending = null; });
+  cache.pending = pending;
+  return pending;
+}
 async function refreshHomeUsage(force = false) {
   startHomeRoutes();
   const target=$("hp-usage-kpis");if(!target)return;
@@ -7769,11 +8463,13 @@ async function refreshHomeUsage(force = false) {
     }
     renderHomeSnapshotTotals(projection);
     if (BOOT.static || !magpieUpdateUI.data) renderMagpieUpdateOffer(projection?.magpieUpdate);
-    const d = projection?.magpieUsagePeriods?.today || projection?.magpieUsage;
+    const today = projection?.homeMagpieToday;
+    const d = today?.ok && Array.isArray(today.sources) && Date.now() / 1000 >= today.since && Date.now() / 1000 < today.since + 86400 ? today : null;
     homeUsageAt = Date.now();
-    renderHomeQuotas(projection?.homeQuotas);
-    const freshness = $('hp-usage-freshness');
-    sampledInfoText(freshness, magpieSnapshotFreshnessText(machine));
+    // 先渲染缓存/快照占位避免首页白屏，再并行拉取实时数据
+    if (!target.children.length && d?.ok && (BOOT.static || nativeMagpieSource === 'all')) {
+      target.innerHTML = magpieKpisHtml(d);
+    }
     if (!BOOT.static && projection?.sysData) renderSys(projection.sysData);
     if (!BOOT.static && machine && displayedChartSnapshot !== machine.generated_at) {
       displayedChartSnapshot = machine.generated_at;
@@ -7781,7 +8477,26 @@ async function refreshHomeUsage(force = false) {
       syncStaticChartReplay();
       drawChart();
     }
-    target.innerHTML = d?.ok ? magpieKpisHtml(d) : `<div class="gempty">${escHtml(t('mp_not_running'))}</div>`;
+    const [quotaSummary, totalSummary] = BOOT.static
+      ? [null, null]
+      : await Promise.all([loadHomeMagpieSummary('quotas', force), loadHomeMagpieSummary('usage', force)]);
+    const quotaRows = BOOT.static ? projection?.homeQuotas : quotaSummary?.quotas;
+    renderHomeQuotas(quotaRows || projection?.homeQuotas);
+    const freshness = $('hp-usage-freshness');
+    const liveSources = totalSummary?.sources || [];
+    const sources = (liveSources.length ? liveSources : ['pve', 'grok-bot'].filter(id => d?.sources.includes(id)))
+      .map(id => id === 'pve' ? 'PVE' : id);
+    const sampled = totalSummary?.sampled_at ? new Date(totalSummary.sampled_at * 1000).toLocaleString(LOCALE_TAG, {hour:'2-digit', minute:'2-digit'}) :
+      d && Number.isFinite(d.sampled_at) ? new Date(d.sampled_at * 1000).toLocaleString(LOCALE_TAG, {hour:'2-digit', minute:'2-digit'}) : '';
+    let homeFreshText = (!BOOT.static && nativeMagpieSource !== 'all')
+      ? `${magpieSourceLabel(nativeMagpieSource)}${sampled ? ' · ' + sampled : ''}`
+      : (sources.length ? t(sources.length === 2 ? 'hp_usage_both' : 'hp_usage_partial', {hosts:sources.join(' + '), time:sampled}) : '');
+    if (!BOOT.static && totalSummary?.grokSleeping && totalSummary?.grokLastSeen && nativeMagpieSource !== 'pve') {
+      homeFreshText = [homeFreshText, t('grok_sleeping_cached', {time: formatGrokCachedTime(totalSummary.grokLastSeen)})].filter(Boolean).join(' · ');
+    }
+    sampledInfoText(freshness, homeFreshText);
+    const liveTotals = totalSummary?.ok ? totalSummary : null;
+    target.innerHTML = liveTotals ? magpieKpisHtml(liveTotals) : d?.ok && (BOOT.static || nativeMagpieSource === 'all') ? magpieKpisHtml(d) : `<div class="gempty">${escHtml(t('mp_not_running'))}</div>`;
   }
   finally {homeUsageBusy=false;if(homeUsageForcePending){homeUsageForcePending=false;queueMicrotask(()=>refreshHomeUsage(true));}}
 }
@@ -7809,9 +8524,9 @@ function setupMagpieLinks() {
   btnConsole.href = getMagpieUrl();
   btnConsole.hidden = false;
 }
-
 function bindAgentSubnav() {
   setupMagpieLinks();
+  initMagpieSourceSelectors();
   const refreshButton = $("btn-refresh-quota");
   if (refreshButton && !refreshButton.dataset.bound) {
     refreshButton.dataset.bound="1";
@@ -8826,10 +9541,11 @@ if (TOUCH) document.addEventListener("touchend", (e) => {
 // --- 触摸手势: 横向滑动不再用于切页(改由底部页签按钮切换),
 //     横向手势交给原生滚动, 让 .act-repos-scroll / .filters 等横向容器可滑动查看被裁剪的内容 ---
 
-// --- 负载/CPU 折线图(最近 24 采样存 localStorage, 捏合调时间窗) ---
+// --- 负载/CPU 折线图(最近 24 采样, 捏合调时间窗, 右上角可切换 PVE / grok-bot) ---
 const chart = $("chart");
 const chartTip = $("chart-tip");
 if (chartTip) document.body.appendChild(chartTip);
+let chartHost = "pve";
 let chartDrawState = null;
 let chartHoverIndex = -1;
 let chartPointerClientX = 0;
@@ -8837,12 +9553,49 @@ let chartPointerFrame = 0;
 let staticChartOffset = 0;
 let chartReplayTimer = null;
 const chartReplayMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+let chartVisible = false;
+let displayedChartSnapshot = null;
+function chartData() {
+  const points = publicSnapshotState.machine?.chartData;
+  if (Array.isArray(points) && points.length) return points;
+  if (Array.isArray(BOOT.chartData) && BOOT.chartData.length) return BOOT.chartData;
+  const fallback = !BOOT.static && Array.isArray(machinesCache.data?.pveChartData)
+    ? machinesCache.data.pveChartData : publicSnapshotState.machine?.pveChartData;
+  return Array.isArray(fallback) ? fallback : [];
+}
+function remoteChartData() {
+  const raw = (!BOOT.static && Array.isArray(machinesCache.data?.grokChartData) && machinesCache.data.grokChartData.length)
+    ? machinesCache.data.grokChartData
+    : (publicSnapshotState.machine?.grokChartData || BOOT.grokChartData || publicSnapshotState.machine?.grokBotChartData || BOOT.grokBotChartData);
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(p => p && Number.isFinite(Number(p.t))).sort((a, b) => a.t - b.t);
+}
+function activeChartData() {
+  if (chartHost === "grok-bot") {
+    const remote = remoteChartData();
+    if (remote.length) return remote.length > 48 ? remote.slice(-48) : remote;
+  }
+  return chartData();
+}
+function syncChartHostSwitch() {
+  const sw = $("chart-host-switch");
+  const hasRemote = remoteChartData().length > 0;
+  if (!hasRemote && chartHost !== "pve") chartHost = "pve";
+  if (!sw) return;
+  sw.hidden = !hasRemote;
+  sw.querySelectorAll("[data-chart-host]").forEach(btn => {
+    btn.setAttribute("aria-pressed", String(btn.dataset.chartHost === chartHost));
+  });
+}
 function syncStaticChartReplay() {
-  if (chartVisible && !document.hidden && !chartReplayMotionQuery.matches && chartData().length > chartWin) {
+  syncChartHostSwitch();
+  const all = activeChartData();
+  if (chartVisible && !document.hidden && !chartReplayMotionQuery.matches && all.length > 1) {
     if (!chartReplayTimer) {
       chartReplayTimer = setInterval(() => {
-        const lastOffset = chartData().length - chartWin;
-        staticChartOffset = staticChartOffset >= lastOffset ? 0 : staticChartOffset + 1;
+        const pts = activeChartData();
+        if (pts.length <= 1) return;
+        staticChartOffset = (staticChartOffset + 1) % pts.length;
         drawChart();
       }, 1000);
     }
@@ -8851,12 +9604,6 @@ function syncStaticChartReplay() {
     chartReplayTimer = null;
   }
 }
-let chartVisible = false;
-let displayedChartSnapshot = null;
-function chartData() {
-  const points = publicSnapshotState.machine?.chartData;
-  return Array.isArray(points) ? points : [];
-}
 let chartWin = 24;
 function chartIndexAt(clientX) {
   const state = chartDrawState;
@@ -8864,29 +9611,36 @@ function chartIndexAt(clientX) {
   const x = clientX - chart.getBoundingClientRect().left;
   const first = state.X(0), last = state.X(state.data.length - 1);
   if (x < first - 8 || x > last + 8) return -1;
+  if (state.data.length === 1) return 0;
   return Math.max(0, Math.min(state.data.length - 1, Math.round((x - first) / state.step)));
+}
+function formatChartTime(ts) {
+  return Number.isFinite(Number(ts))
+    ? new Intl.DateTimeFormat(LOCALE_TAG, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(Number(ts)))
+    : "—";
 }
 function updateChartTooltip(index) {
   if (!chartTip || !chartDrawState) return;
-  const sample = chartDrawState.data[index];
+  const state = chartDrawState;
+  const sample = state.data[index];
   if (!sample) { chartTip.hidden = true; return; }
-  const when = Number.isFinite(Number(sample.t))
-    ? new Intl.DateTimeFormat(LOCALE_TAG, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date(Number(sample.t)) )
-    : "—";
-  chartTip.innerHTML = `<time class="chart-tip-time">${escHtml(when)}</time><div class="chart-tip-rows">` +
-    chartDrawState.series.map(item => {
+  chartTip.innerHTML = `<time class="chart-tip-time">${escHtml(formatChartTime(sample.t))}</time><div class="chart-tip-rows">` +
+    state.series.map(item => {
       const value = sample[item.key];
       return `<div class="chart-tip-row"><span><i style="background:${escAttr(item.color)}"></i>${escHtml(item.label)}</span><b>${value == null || !Number.isFinite(Number(value)) ? "—" : escHtml(item.format(value))}</b></div>`;
     }).join("") + `</div>`;
   chartTip.hidden = false;
   const rect = chart.getBoundingClientRect();
   const tip = chartTip.getBoundingClientRect();
-  const x = rect.left + chartDrawState.X(index);
-  chartTip.style.left = `${Math.max(tip.width / 2 + 10, Math.min(innerWidth - tip.width / 2 - 10, x))}px`;
+  const x = rect.left + state.X(index);
+  const maxRight = Math.min(innerWidth - 10, rect.right);
+  const leftPos = x + 12 + tip.width <= maxRight ? x + 12 : Math.max(10, x - tip.width - 12);
+  chartTip.style.left = `${leftPos}px`;
   chartTip.style.top = `${Math.max(10, Math.min(innerHeight - tip.height - 10, rect.top + 8))}px`;
 }
 function drawChart(now = performance.now()) {
   if (!chart) return;
+  syncChartHostSwitch();
   const rect = chart.getBoundingClientRect();
   const w = Math.round(rect.width || chart.clientWidth);
   const h = Math.round(rect.height || chart.clientHeight || 150);
@@ -8904,7 +9658,7 @@ function drawChart(now = performance.now()) {
   const ctx = chart.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  const all = chartData();
+  const all = activeChartData();
   const emptyEl = $("chart-empty");
   const winEl = $("chart-win");
   if (!all.length) {
@@ -8916,39 +9670,55 @@ function drawChart(now = performance.now()) {
     return;
   }
   if (emptyEl) emptyEl.style.display = "none";
-  if (winEl) winEl.textContent = t("chart_win", { n: Math.min(chartWin, all.length) });
+  const winSize = Math.min(chartWin, all.length);
+  if (winEl) winEl.textContent = t("chart_win", { n: winSize });
 
-  const maxOffset = Math.max(0, all.length - chartWin);
-  const offset = chartReplayMotionQuery.matches ? maxOffset : Math.min(staticChartOffset, maxOffset);
-  const data = all.slice(offset, offset + chartWin);
-  const maxL = Math.max(2, ...data.map(d => d.load || 0));
-  const step = (w - 24) / Math.max(chartWin - 1, 1);
+  const offset = chartReplayMotionQuery.matches
+    ? Math.max(0, all.length - winSize)
+    : ((staticChartOffset % all.length) + all.length) % all.length;
+  const data = Array.from({ length: winSize }, (_, i) => all[(offset + i) % all.length]);
+
+  const maxL = Math.max(2, ...all.map(d => Number(d.load) || 0));
+  const step = (w - 24) / Math.max(winSize - 1, 1);
   const X = i => (w - 12) - (data.length - 1 - i) * step;
+
   // 主题色从 CSS 变量读取(getComputedStyle), 明暗主题切换即跟随
   const cs = getComputedStyle(document.documentElement);
   const cssVar = (n) => cs.getPropertyValue(n).trim();
   const CH = { cpu: cssVar("--ch-cpu") || "#0a84ff", load: cssVar("--ch-load") || "#30d158",
                mem: cssVar("--ch-mem") || "#ff9f0a", swap: cssVar("--ch-swap") || "#bf5af2",
                grid: cssVar("--ch-grid") || "rgba(255,255,255,.08)" };
+  const bgColor = cssVar("--bg-elev") || "#11151c";
   // 网格线
   ctx.strokeStyle = CH.grid; ctx.lineWidth = 1;
   [0.25, 0.5, 0.75].forEach(f => { ctx.beginPath(); ctx.moveTo(0, h * f); ctx.lineTo(w, h * f); ctx.stroke(); });
 
-  // 实际系统曲线只使用真实采样；新点到来时 24 点窗口从右向左推进。
+  // 实际系统曲线只使用真实采样；完整折线每秒向左步进一格，两台机器完全一致。
   const series = [
-    { key: "cpu", label: t("sys_cpu"), color: CH.cpu, format: v => `${Number(v).toFixed(1)}%`, y: d => h - 6 - (d.cpu || 0) / 100 * (h - 18) },
-    { key: "mem", label: t("sys_mem"), color: CH.mem, format: v => `${Number(v).toFixed(1)}%`, y: d => h - 6 - (d.mem || 0) / 100 * (h - 18) },
-    { key: "swap", label: "Swap", color: CH.swap, format: v => `${Number(v).toFixed(1)}%`, y: d => h - 6 - (d.swap || 0) / 100 * (h - 18) },
-    { key: "load", label: t("sys_load"), color: CH.load, format: v => Number(v).toFixed(2), y: d => h - 6 - (d.load || 0) / maxL * (h - 18) },
+    { key: "cpu", label: t("sys_cpu"), color: CH.cpu, format: v => `${Number(v).toFixed(1)}%`, y: d => h - 6 - (Number(d.cpu) || 0) / 100 * (h - 18) },
+    { key: "mem", label: t("sys_mem"), color: CH.mem, format: v => `${Number(v).toFixed(1)}%`, y: d => h - 6 - (Number(d.mem) || 0) / 100 * (h - 18) },
+    { key: "swap", label: "Swap", color: CH.swap, format: v => `${Number(v).toFixed(1)}%`, y: d => h - 6 - (Number(d.swap) || 0) / 100 * (h - 18) },
+    { key: "load", label: t("sys_load"), color: CH.load, format: v => Number(v).toFixed(2), y: d => h - 6 - (Number(d.load) || 0) / maxL * (h - 18) },
   ];
-  chartDrawState = { data, w, h, step, X, series };
+  chartDrawState = { data, w, h, step, X, series, host: chartHost };
   if (chartHoverIndex >= data.length) chartHoverIndex = data.length - 1;
+
+  const isValid = (d, key) => d && d[key] != null && Number.isFinite(Number(d[key]));
   const drawLine = (item, width) => {
-    ctx.strokeStyle = item.color; ctx.lineWidth = width; ctx.beginPath();
-    data.forEach((d, i) => { const y = item.y(d); i ? ctx.lineTo(X(i), y) : ctx.moveTo(X(i), y); });
+    ctx.strokeStyle = item.color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    let started = false;
+    data.forEach((d, i) => {
+      if (!isValid(d, item.key)) { started = false; return; }
+      const x = X(i), y = item.y(d);
+      if (started) ctx.lineTo(x, y);
+      else { ctx.moveTo(x, y); started = true; }
+    });
     ctx.stroke();
     ctx.fillStyle = item.color;
     data.forEach((d, i) => {
+      if (!isValid(d, item.key)) return;
       ctx.beginPath(); ctx.arc(X(i), item.y(d), 2.1, 0, Math.PI * 2); ctx.fill();
     });
   };
@@ -8959,21 +9729,51 @@ function drawChart(now = performance.now()) {
     ctx.strokeStyle = CH.grid; ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(pointX, 0); ctx.lineTo(pointX, h); ctx.stroke(); ctx.setLineDash([]);
     series.forEach(item => {
+      if (!isValid(data[chartHoverIndex], item.key)) return;
       ctx.beginPath(); ctx.arc(pointX, item.y(data[chartHoverIndex]), 4.4, 0, Math.PI * 2);
       ctx.fillStyle = item.color; ctx.fill();
-      ctx.strokeStyle = cssVar("--bg-elev") || "#11151c"; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.strokeStyle = bgColor; ctx.lineWidth = 1.5; ctx.stroke();
     });
     updateChartTooltip(chartHoverIndex);
   }
 
-  // 图例(现代无衬线体防宽体字畸变)
+  // 图例(现代无衬线体防宽体字畸变; 加浅描边防止高负载折线穿过文字时看不清)
   ctx.font = "600 11px system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'SF Pro Text', sans-serif";
-  const lastD = data[data.length - 1];
-  ctx.fillStyle = CH.cpu; ctx.fillText("CPU " + Number(lastD.cpu || 0).toFixed(1) + "%", 8, 16);
-  ctx.fillStyle = CH.mem; ctx.fillText("mem " + Number(lastD.mem || 0).toFixed(1) + "%", 8, 32);
-  ctx.fillStyle = CH.swap; ctx.fillText("swap " + Number(lastD.swap || 0).toFixed(1) + "%", 8, 48);
-  ctx.fillStyle = CH.load; ctx.fillText("load " + Number(lastD.load || 0).toFixed(1), 8, 64);
+  const latestVal = (key) => {
+    for (let i = data.length - 1; i >= 0; i--) {
+      if (isValid(data[i], key)) return Number(data[i][key]);
+    }
+    return null;
+  };
+  const fmtPct = v => v == null ? "—" : v.toFixed(1) + "%";
+  const fmtLoad = v => v == null ? "—" : v.toFixed(1);
+  const drawLegend = (color, text, y) => {
+    ctx.save();
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = bgColor;
+    ctx.strokeText(text, 8, y);
+    ctx.fillStyle = color;
+    ctx.fillText(text, 8, y);
+    ctx.restore();
+  };
+  drawLegend(CH.cpu, "CPU " + fmtPct(latestVal("cpu")), 16);
+  drawLegend(CH.mem, "mem " + fmtPct(latestVal("mem")), 32);
+  drawLegend(CH.swap, "swap " + fmtPct(latestVal("swap")), 48);
+  drawLegend(CH.load, "load " + fmtLoad(latestVal("load")), 64);
 }
+document.querySelectorAll("#chart-host-switch [data-chart-host]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const next = btn.dataset.chartHost;
+    if (!next || next === chartHost) return;
+    chartHost = next;
+    staticChartOffset = 0;
+    chartHoverIndex = -1;
+    if (chartTip) chartTip.hidden = true;
+    syncStaticChartReplay();
+    drawChart();
+  });
+});
 if (chart) {
   chart.addEventListener("pointerdown", e => {
     if (e.pointerType !== "touch" || !e.isPrimary) return;
@@ -10195,11 +10995,12 @@ bindRepoShareDialog();
 initLoginButton();
 initMagpieConnectionCard();
 initMagpieUpdate();
+initGrokWake();
 setupMagpieLinks();
 renderMonthCalendar();
 bindGithubYearPills();
 load(!BOOT.static);
-loadVms();
+loadMachines();
 renderConnbar();   // 顶栏只读状态
 // AI 清理: 首页面板按钮 + 弹层关闭(独立于工具页惰性初始化, 首页直达)
 $("hp-aiclean-run")?.addEventListener("click", aiCleanHome);
@@ -11058,40 +11859,37 @@ function bindGithubYearPills() {
   });
 }
 
-// Home desktop preview is private; the public shell never contacts this endpoint.
+// Private pages refresh a small preview from the authenticated same-origin endpoint;
+// public pages only load the already-blurred, scheduled snapshot.
 (() => {
-  const button = $('hp-remote-open'), status = $('hp-remote-status'), image = $('hp-remote-image');
-  const dialog = $('hp-remote-dialog'), frame = $('hp-remote-frame'), link = $('hp-remote-window');
-  if (!button || !status || !image || !dialog || !frame || !link) return;
-  if (BOOT.static) { button.addEventListener('click', () => { status.hidden = false; status.textContent = t('hp_remote_static'); }); return; }
-  let remoteUrl = '', imageUrl = '', loading = false;
+  const status = $('hp-remote-status'), image = $('hp-remote-image');
+  if (!status || !image) return;
+  if (BOOT.static) {
+    image.addEventListener('load', () => { image.hidden = false; status.hidden = true; }, {once:true});
+    image.addEventListener('error', () => { image.hidden = true; status.hidden = false; status.textContent = t('hp_remote_failed'); }, {once:true});
+    image.src = (BOOT.remotePreviewUrl || '') + '?v=' + Date.now();
+    if (image.complete && image.naturalWidth > 0) { image.hidden = false; status.hidden = true; }
+    return;
+  }
+  let loading = false;
   async function loadPreview() {
-    if (loading) return false;
+    if (loading) return;
     loading = true;
     try {
       const response = await fetch('/api/console/home-desktop', withSessionOptions({cache:'no-store'}));
       if (!response.ok || !response.headers.get('content-type')?.startsWith('image/jpeg')) throw Error();
-      const url = new URL(response.headers.get('X-Tailremote-URL'));
-      if (url.protocol !== 'https:' || url.port !== '7443' || !url.hostname.endsWith('.ts.net')) throw Error();
       const blob = await response.blob();
-      if (imageUrl) URL.revokeObjectURL(imageUrl);
-      imageUrl = URL.createObjectURL(blob); image.src = imageUrl; image.hidden = false;
-      status.hidden = true; remoteUrl = url.href; link.href = remoteUrl;
-      return true;
-    } catch (_) { status.hidden = false; status.textContent = t('hp_remote_failed'); return false; }
+      const url = URL.createObjectURL(blob);
+      const previous = image.dataset.objectUrl;
+      image.dataset.objectUrl = url;
+      image.onload = () => { image.hidden = false; status.hidden = true; if (previous) URL.revokeObjectURL(previous); };
+      image.onerror = () => { URL.revokeObjectURL(url); image.hidden = true; status.hidden = false; status.textContent = t('hp_remote_failed'); };
+      image.src = url;
+    } catch (_) { status.hidden = false; status.textContent = t('hp_remote_failed'); }
     finally { loading = false; }
   }
-  button.addEventListener('click', async () => {
-    try {
-      if (!authState.authenticated) await requestAuth('login');
-      if (!remoteUrl && !await loadPreview()) return;
-      frame.src = remoteUrl; dialog.showModal();
-    } catch (_) { status.hidden = false; status.textContent = t('hp_remote_failed'); }
-  });
-  $('hp-remote-close')?.addEventListener('click', () => dialog.close());
-  dialog.addEventListener('close', () => { frame.removeAttribute('src'); button.focus(); });
-  requestAuth('session').then(state => { if (state.authenticated) loadPreview(); }).catch(() => {});
-  setInterval(() => { if (!document.hidden && authState.authenticated) loadPreview(); }, 15000);
+  loadPreview();
+  setInterval(() => { if (!document.hidden) loadPreview(); }, 15000);
 })();
 
 // 启动时把所有原生 select 替换为自绘下拉；旧 .select-model 保持隐藏数据源。

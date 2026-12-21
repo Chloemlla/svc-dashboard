@@ -25,6 +25,7 @@ class MachineExportTest(unittest.TestCase):
         self.nas_path = '/'.join(('', 'data', 'NAS', 'private'))
         self.nas_root = '/'.join(('', 'data', 'NAS'))
         stack.enter_context(patch.dict(os.environ, {'SVC_DASHBOARD_STATIC_STATE': str(self.state)}))
+        stack.enter_context(patch('svcdash.console_desktop.blurred_preview', return_value=None))
         self.services = stack.enter_context(patch.object(export.procscan, 'gather', return_value=[{
             'name': 'test-service', 'port': 80, 'ip': self.private_ip, 'cmdline': 'sensitive command',
             'cwd': self.nas_path,
@@ -32,7 +33,13 @@ class MachineExportTest(unittest.TestCase):
         self.system = stack.enter_context(patch.object(export.sysinfo, 'sys_info', return_value={
             'cpu_usage': 2, 'test': self.synthetic_secret + ' ' + self.nas_path + ' ' + self.other_private_ip,
         }))
+        stack.enter_context(patch.object(export.machines, '_REMOTE_CACHE_PATH', str(root / 'remote.json')))
+        stack.enter_context(patch.object(export.machines, '_REMOTE_HISTORY_PATH', str(root / 'remote-history.json')))
+        stack.enter_context(patch('svcdash.grok_wake._CONFIG_PATH', str(root / 'grok-wake.json')))
+        self.home_usage = stack.enter_context(patch('svcdash.home_magpie.collect', return_value={'ok': False}))
+        self.remote_machine = stack.enter_context(patch.object(export.machines, '_remote', return_value=None))
         stack.enter_context(patch.object(export, '_machine_chart_history', return_value=[{'t': 1000, 'cpu': 5}]))
+        stack.enter_context(patch.object(export, '_remote_chart_history', return_value=[]))
         stack.enter_context(patch.object(export.goals, 'scan_goals', return_value=[]))
         stack.enter_context(patch.object(export.goals, 'parse_completed_goals', return_value=[]))
         stack.enter_context(patch.object(export.goals, 'parse_watchdog_events', return_value=[{
@@ -67,6 +74,46 @@ class MachineExportTest(unittest.TestCase):
             'ok': True, 'sampledAt': 1796033821, 'agents': [], 'mcp': [], 'skills': [],
             'hidden': {'mcp': 0, 'skills': 0}, 'skillUsage': {},
         }))
+
+    def test_export_retains_previous_remote_card_when_no_remote_cache_exists(self):
+        old_card = {
+            'id': 'grok-bot', 'status': 'online', 'cpu_model': 'AMD EPYC', 'cpu_cores': 16,
+            'cpu_percent': 42, 'memory_total': 100, 'memory_used': 70, 'memory_percent': 70,
+            'disk_total': 200, 'disk_used': 80, 'disk_percent': 40,
+            'uptime_seconds': 86400, 'sampled_at': 1700000100, 'region': 'US · Ohio (AWS)',
+            'country_code': 'US', 'lan_ip': None, 'tailscale_ip': None,
+        }
+        previous = {'ok': True, 'pages': {'en': {'machinesData': {'machines': [old_card]}}}}
+        def read_previous(dest, filename, previous_data_dir=None):
+            return previous if filename == 'machine.json' else None
+        with patch.object(export, '_read_previous_json', side_effect=read_previous):
+            export.export_machine_snapshot(self.dest)
+        for page in self.read('machine.json')['pages'].values():
+            remote = next(m for m in page['machinesData']['machines'] if m['id'] == 'grok-bot')
+            self.assertEqual(remote['status'], 'unknown')
+            self.assertEqual(remote['cpu_percent'], 42)
+            self.assertEqual(remote['memory_used'], 70)
+            self.assertEqual(remote['sampled_at'], 1700000100)
+
+    def test_blurred_tailremote_preview_is_saved_as_a_separate_image(self):
+        image = b'\xff\xd8' + b'jpeg-preview' + b'\xff\xd9'
+        with patch('svcdash.console_desktop.blurred_preview', return_value=image):
+            export.export_machine_snapshot(self.dest)
+        self.assertEqual((self.dest / 'tailremote-preview.jpg').read_bytes(), image)
+
+    def test_machine_cards_export_collects_and_projects_remote(self):
+        self.remote_machine.return_value = {'cpu_model': 'AMD EPYC 7763', 'cpu_count': 64,
+            'cpu_usage': 12, 'mem': {'total': 100, 'percent': 40},
+            'disk': {'total': 200, 'percent': 50}, 'uptime': 123,
+            'sampled_at': 1700000123, 'hostname': 'private-host', 'path': '/home/private'}
+        export.export_machine_snapshot(self.dest)
+        self.remote_machine.assert_called_once()
+        for page in self.read('machine.json')['pages'].values():
+            remote = page['machinesData']['machines'][1]
+            self.assertEqual(remote['status'], 'online')
+            self.assertEqual(remote['cpu_cores'], 64)
+            self.assertEqual(remote['sampled_at'], 1700000100)
+            self.assertNotIn('private', repr(remote))
 
     def test_update_status_is_a_small_read_only_machine_page_projection(self):
         raw = {'state': 'ready', 'current': '0.1.1', 'latest': '0.1.2',
@@ -268,7 +315,7 @@ class MachineExportTest(unittest.TestCase):
         self.assertTrue(result['ok'])
         self.assertIsInstance(result['generated_at'], int)
         self.assertEqual(set(result['pages']), {'zh', 'en', 'ja'})
-        self.assertEqual(set(result), {'ok', 'generated_at', 'pages', 'chartData', 'extensionCatalog'})
+        self.assertEqual(set(result), {'ok', 'generated_at', 'pages', 'chartData', 'grokChartData', 'pveChartData', 'extensionCatalog'})
         catalog = result['extensionCatalog']
         self.assertTrue(catalog['ok'])
         self.assertEqual(catalog, self.catalog.return_value)
@@ -352,19 +399,21 @@ class RepoCacheTest(unittest.TestCase):
 
 
 class ChartExportTest(unittest.TestCase):
-    def test_captures_a_fresh_one_second_recording_and_retains_it_on_failure(self):
+    def test_captures_contiguous_recording_and_retains_it_on_failure(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'SVC_DASHBOARD_STATIC_STATE': root}):
             path = Path(root) / 'chart.json'
-            path.write_text(json.dumps([{'t': 1, 'cpu': 2}]))
-            readings = [{'cpu_usage': None}, {'cpu_usage': 9, 'loadavg': [0.2], 'mem': {'percent': 10, 'swap_percent': 1}}]
-            with patch.object(export.sysinfo, 'sys_chart_info', side_effect=readings), \
-                 patch.object(export.time, 'time', return_value=100), patch.object(export.time, 'sleep') as sleep:
+            previous = [{'t': 1, 'cpu': 2}]
+            path.write_text(json.dumps(previous))
+            sample = {'cpu_usage': 9, 'loadavg': [0.2], 'mem': {'percent': 10, 'swap_percent': 1}}
+            with patch.object(export.sysinfo, 'sys_chart_info', side_effect=[{'cpu_usage': None}] + [sample] * 32), \
+                 patch.object(export.time, 'time', side_effect=range(100, 132)), patch.object(export.time, 'sleep') as sleep:
                 history = export._machine_chart_history()
-            self.assertEqual(sleep.call_count, 1)
-            self.assertEqual(history[0], {'t': 1, 'cpu': 2})
-            self.assertEqual(history[-1]['cpu'], 9)
-            self.assertEqual(history[-1]['t'], 100000)
+            self.assertEqual(sleep.call_count, 32)
+            self.assertEqual(len(history), 32)
+            self.assertEqual([p['t'] for p in history], list(range(100000, 132000, 1000)))
+            self.assertTrue(all(p['cpu'] == 9 for p in history))
             self.assertEqual(json.loads(path.read_text()), history)
-            with patch.object(export.sysinfo, 'sys_chart_info', return_value={'cpu_usage': None}), \
+            with patch.object(export.sysinfo, 'sys_chart_info', side_effect=[sample, {'cpu_usage': None}]), \
                  patch.object(export.time, 'sleep'):
                 self.assertEqual(export._machine_chart_history(), history)
+            self.assertEqual(json.loads(path.read_text()), history)

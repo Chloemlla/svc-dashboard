@@ -126,6 +126,12 @@ const readTags = new WeakMap();
 // signal, when given, cancels the request (a read the reader moved on from)
 async function api(path, body, heads, signal) {
   if (web && path === "open") { window.open(body.url, "_blank", "noopener"); return null; }
+  if(!path.startsWith('usage/summary')){
+    const source = window.SVC_MAGPIE_SOURCE || 'pve';
+    const sourceParam = /([?&])source=[^&]*/;
+    if(sourceParam.test(path)) path=path.replace(sourceParam, '$1source='+encodeURIComponent(source));
+    else path += (path.includes('?') ? '&' : '?')+'source='+encodeURIComponent(source);
+  }
   // a segment may be an agent id, and omp's named profiles are omp#<name>:
   // left raw, the browser reads #work as the fragment and the request
   // reaches the default omp row (#1187). Only # is encoded: ? = & stay a
@@ -355,7 +361,7 @@ function toneCheck(img) {
     swap();
   }, { once: true });
 }
-const pngIcons = new Set(["crush", "zcode", "alma", "hanako", "cindy", "lody", "typesafe", "atomcode", "snow", "mlx-serve", "gpustack", "mothx", "zoo-code", "kimi-code-desktop", "openbot", "avibe", "kun"]);
+const pngIcons = new Set(["crush", "zcode", "alma", "hanako", "cindy", "lody", "typesafe", "atomcode", "snow", "mlx-serve", "gpustack", "mothx", "zoo-code", "kimi-code-desktop", "openbot", "avibe", "kun", "aigocode", "catpaw", "copilot-app", "hindsight", "nowledge-mem", "orca", "pi-desktop", "popagent"]);
 
 // lazy: a picture in a long list (Plugins' rows) is asked for near the
 // screen: each SVG an <img> draws is a ~0.6 MB webview document, kept (#909)
