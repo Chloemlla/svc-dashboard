@@ -27,6 +27,7 @@ _LOCK = threading.Lock()
 _LAST_WAKE_MONO = 0.0
 _LAST_WAKE_WALL = 0
 _WAKE_COOLDOWN = 15.0
+_TIMER_UNIT = 'svc-dashboard-grok-wake.timer'
 _PROBE_HOST = 'grok-bot'
 _PROBE_TIMEOUT_SEC = 3
 _PONG_LATENCY_RE = re.compile(r'in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)\b', re.IGNORECASE)
@@ -85,7 +86,8 @@ def _load_config():
     if env_url:
         valid, err = validate_webhook_url(env_url)
         if not err:
-            return {'url': valid, 'secret': env_secret}
+            disabled = (os.environ.get('SVC_GROK_WAKE_DISABLED') or '').strip() == '1'
+            return {'url': valid, 'secret': env_secret, 'enabled': not disabled}
     try:
         with open(_CONFIG_PATH, encoding='utf-8') as f:
             raw = f.read(16384)
@@ -96,13 +98,20 @@ def _load_config():
         if err:
             return None
         secret = data.get('secret')
-        return {'url': valid, 'secret': secret.strip() if isinstance(secret, str) else ''}
+        return {'url': valid, 'secret': secret.strip() if isinstance(secret, str) else '',
+                'enabled': data.get('enabled') is not False}
     except (OSError, ValueError, TypeError):
         return None
 
 
 def is_configured():
     return _load_config() is not None
+
+
+def webhook_enabled():
+    """SVC switch: False stops every webhook path (timer, snapshot, manual)."""
+    cfg = _load_config()
+    return bool(cfg and cfg.get('enabled') is not False)
 
 
 def _normalize_secret(raw):
@@ -116,6 +125,24 @@ def _normalize_secret(raw):
     return s
 
 
+def _atomic_write(path, obj):
+    """0600 atomic replace; raises OSError on failure."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path + '.lock', 'a', encoding='utf-8') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tmp = path + '.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, ensure_ascii=False, separators=(',', ':'))
+        if os.geteuid() == 0:
+            try:
+                st_home = config.SERVICE_HOME.stat()
+                os.chown(tmp, st_home.st_uid, st_home.st_gid)
+            except OSError:
+                pass
+        os.replace(tmp, path)
+
+
 def save_config(body):
     if not isinstance(body, dict):
         return 400, {'ok': False, 'code': 'bad_request'}
@@ -127,6 +154,22 @@ def save_config(body):
         except OSError:
             return 500, {'ok': False, 'code': 'save_failed'}
         return 200, {'ok': True, 'configured': False, 'status': status()}
+    # Switch-only update: {"enabled": bool} keeps url/secret untouched.
+    if 'url' not in body and type(body.get('enabled')) is bool:
+        try:
+            with open(_CONFIG_PATH, encoding='utf-8') as f:
+                current = json.loads(f.read(16384))
+        except (OSError, ValueError, TypeError):
+            current = None
+        if not isinstance(current, dict) or validate_webhook_url(current.get('url'))[1]:
+            return 400, {'ok': False, 'code': 'not_configured'}
+        current['enabled'] = body['enabled']
+        try:
+            _atomic_write(_CONFIG_PATH, current)
+        except OSError:
+            return 500, {'ok': False, 'code': 'save_failed'}
+        return 200, {'ok': True, 'configured': True,
+                     'hasSecret': bool(current.get('secret')), 'status': status()}
     url, err = validate_webhook_url(body.get('url'))
     if err:
         return 400, {'ok': False, 'code': err}
@@ -141,22 +184,17 @@ def save_config(body):
         existing = _load_config()
         if existing:
             cred = _normalize_secret(existing.get('secret', ''))
-    path = _CONFIG_PATH
+    # Keep the webhook switch state across URL/secret edits unless explicitly provided.
+    enabled = body.get('enabled')
+    if type(enabled) is not bool:
+        try:
+            with open(_CONFIG_PATH, encoding='utf-8') as f:
+                prev = json.loads(f.read(16384))
+            enabled = prev.get('enabled') is not False if isinstance(prev, dict) else True
+        except (OSError, ValueError, TypeError):
+            enabled = True
     try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        with open(path + '.lock', 'a', encoding='utf-8') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            tmp = path + '.tmp'
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                json.dump({'url': url, 'secret': cred}, f, ensure_ascii=False, separators=(',', ':'))
-            if os.geteuid() == 0:
-                try:
-                    st_home = config.SERVICE_HOME.stat()
-                    os.chown(tmp, st_home.st_uid, st_home.st_gid)
-                except OSError:
-                    pass
-            os.replace(tmp, path)
+        _atomic_write(_CONFIG_PATH, {'url': url, 'secret': cred, 'enabled': enabled})
     except OSError:
         return 500, {'ok': False, 'code': 'save_failed'}
     return 200, {'ok': True, 'configured': True, 'hasSecret': bool(cred), 'status': status()}
@@ -218,6 +256,37 @@ def probe_peer(timeout_sec=_PROBE_TIMEOUT_SEC):
     return {'awake': False, 'latencyMs': None, 'checkedAt': checked_at}
 
 
+def timer_status():
+    """Return the actual user timer state; never infer success from a command alone."""
+    try:
+        enabled = subprocess.run(['systemctl', '--user', 'is-enabled', _TIMER_UNIT],
+                                 capture_output=True, text=True, timeout=5)
+        active = subprocess.run(['systemctl', '--user', 'is-active', _TIMER_UNIT],
+                                capture_output=True, text=True, timeout=5)
+        e, a = enabled.stdout.strip(), active.stdout.strip()
+        if e not in ('enabled', 'disabled') or a not in ('active', 'inactive', 'failed'):
+            return {'available': False}
+        return {'available': True, 'enabled': e == 'enabled', 'active': a == 'active'}
+    except (OSError, subprocess.TimeoutExpired):
+        return {'available': False}
+
+
+def set_timer(body):
+    if not isinstance(body, dict) or type(body.get('enabled')) is not bool:
+        return 400, {'ok': False, 'code': 'bad_request'}
+    desired = body['enabled']
+    try:
+        action = 'enable' if desired else 'disable'
+        result = subprocess.run(['systemctl', '--user', action, '--now', _TIMER_UNIT],
+                                capture_output=True, text=True, timeout=15)
+        state = timer_status()
+        if result.returncode or not state.get('available') or state.get('enabled') != desired or state.get('active') != desired:
+            return 503, {'ok': False, 'code': 'timer_update_failed', 'timer': state}
+        return 200, {'ok': True, 'timer': state}
+    except (OSError, subprocess.TimeoutExpired):
+        return 503, {'ok': False, 'code': 'timer_update_failed', 'timer': timer_status()}
+
+
 def status():
     cfg = _load_config()
     now_mono = time.monotonic()
@@ -227,17 +296,34 @@ def status():
     return {
         'configured': cfg is not None,
         'hasSecret': bool(cfg and cfg.get('secret')),
+        'webhookEnabled': (cfg.get('enabled') is not False) if cfg else None,
         'lastWakeAt': last_wake,
         'cooldownRemaining': rem,
         'peer': magpie_peer.peer_status(),
+        'timer': timer_status(),
     }
 
 
-def trigger(*, reason='manual', force=False):
+_MESSAGE_MAX = 200
+_CONTROL_RE = re.compile(r'[\x00-\x1f\x7f\u2028\u2029]+')
+
+
+def clean_message(message):
+    """Short one-line task intro for the wake payload (plain text, capped)."""
+    if not isinstance(message, str):
+        return None
+    text = _CONTROL_RE.sub(' ', message)
+    text = ' '.join(text.split())[:_MESSAGE_MAX].strip()
+    return text or None
+
+
+def trigger(*, reason='manual', force=False, message=None):
     global _LAST_WAKE_MONO, _LAST_WAKE_WALL
     cfg = _load_config()
     if not cfg:
         return 400, {'ok': False, 'code': 'not_configured'}
+    if cfg.get('enabled') is False:
+        return 403, {'ok': False, 'code': 'disabled', 'status': status()}
     if not force:
         probe = probe_peer()
         if probe.get('awake') is True:
@@ -266,12 +352,15 @@ def trigger(*, reason='manual', force=False):
         _LAST_WAKE_MONO = now_mono
     webhook_id = 'msg_' + secrets.token_hex(12)
     ts = str(int(time.time()))
-    payload_text = json.dumps({
+    body_obj = {
         'event': 'svc_dashboard.wake',
         'source': 'pve',
         'reason': str(reason)[:32],
         'timestamp': int(ts),
-    }, separators=(',', ':'))
+    }
+    intro = clean_message(message) or clean_message(f'wake | {reason}') or 'wake'
+    body_obj['message'] = intro
+    payload_text = json.dumps(body_obj, separators=(',', ':'), ensure_ascii=False)
     headers = {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
@@ -318,12 +407,15 @@ def trigger(*, reason='manual', force=False):
     }
 
 
-def check_and_wake_cli():
+def check_and_wake_cli(message=None):
     """Hourly scheduled task: check grok-bot via Tailscale ping; wake only if sleeping."""
     if not is_configured():
         print('[grok-wake] webhook not configured; skipping', flush=True)
         return 0
-    code, res = trigger(reason='hourly-timer')
+    if not webhook_enabled():
+        print('[grok-wake] webhook disabled by SVC switch; skipping', flush=True)
+        return 0
+    code, res = trigger(reason='hourly-timer', message=message)
     if code == 200 and res.get('alreadyOnline'):
         ms = res.get('latencyMs')
         suffix = f' ({ms}ms)' if ms is not None else ''
@@ -362,5 +454,7 @@ def check_and_wake_cli():
 
 if __name__ == '__main__':
     if '--check-and-wake' in sys.argv[1:]:
-        raise SystemExit(check_and_wake_cli())
+        _args = sys.argv[1:]
+        _msg = _args[_args.index('--message') + 1] if '--message' in _args and _args.index('--message') + 1 < len(_args) else None
+        raise SystemExit(check_and_wake_cli(message=_msg))
     print(json.dumps(probe_peer(), ensure_ascii=False))
